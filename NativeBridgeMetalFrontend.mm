@@ -6779,8 +6779,11 @@ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!
 static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
 static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
-  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store 1=other, 2=RenderBox).
+  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store 1=other, 2=withhold).
   // Eliminates ~60% WindowServer CPU burn inside dyld4::dladdr() on every MTLPixelFormatGetInfoForDevice call!
+  // Also withhold Apple3 (1003) from WeatherUI.framework: MetalDeviceInfo's supportXR10/supportXR10ForDevice: checks
+  // supportsFamily:MTLGPUFamilyApple3 instead of supportsExtendedXR10Formats, causing CLKUIMetalQuadView (MoonView)
+  // to pass MTLPixelFormatBGR10_XR_sRGB (555) to CAMetalLayer and crash with CAMetalLayerInvalid.
   static std::atomic<uintptr_t> sCallerCache[64];
   const uintptr_t ra=(uintptr_t)__builtin_return_address(0)&~(uintptr_t)3;
   const unsigned slot=(unsigned)((ra>>2)^(ra>>10))&63u;
@@ -6789,9 +6792,10 @@ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
    if((cur&3u)==2u)return NO;
   } else {
    Dl_info caller={};
-   const bool isRb=dladdr((const void *)ra,&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/");
-   sCallerCache[slot].store(ra|(isRb?2u:1u),std::memory_order_relaxed);
-   if(isRb)return NO;
+   const bool withhold=dladdr((const void *)ra,&caller) && caller.dli_fname &&
+    (strstr(caller.dli_fname,"/RenderBox.framework/") || strstr(caller.dli_fname,"/WeatherUI.framework/"));
+   sCallerCache[slot].store(ra|(withhold?2u:1u),std::memory_order_relaxed);
+   if(withhold)return NO;
   }
  }
  return gFamilyAnswer(self,_cmd,family);

@@ -69,9 +69,17 @@ inline std::string writerDirectory() {
 }  // namespace systemcache
 
 // Call before the first Vulkan device is opened, including the optional smoke path.
-inline void configureShaderDiskCache(const std::string &root) {
+inline void configureShaderDiskCache(const std::string &root, bool readableByAll = false) {
     if (root.empty()) return;
     const std::string ir3 = root + "/ir3";
-    mkdir(ir3.c_str(), 0700);
+    const mode_t mode = readableByAll ? 0755 : 0700;
+    mkdir(ir3.c_str(), mode);
+    if (readableByAll) {
+        struct stat st = {};
+        if (lstat(ir3.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+            (st.st_uid == getuid() || geteuid() == 0) && (st.st_mode & 0777) != 0755) {
+            chmod(ir3.c_str(), 0755);
+        }
+    }
     if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
 }

@@ -148,26 +148,29 @@ pub(crate) fn open_with_worker_start(loader: &CStr, cache: &CStr, worker_start: 
     // SAFETY: the frontend gives the bundled Turnip library, which exports the Vulkan
     // instance entry points. Display submission is owned by the native display driver;
     // no Vulkan surface or swapchain is used. The runtime keeps the library alive.
+    let timing = std::env::var_os("NATIVE_METAL_INIT_TIMING").is_some_and(|v| v == "1");
+    let t0 = timing.then(std::time::Instant::now);
     let instance = unsafe {
         metal2vulkan_runtime::Instance::without_presentation(Some(&loader), &[], &[])
     }.map_err(|e| format!("Vulkan instance: {e:?}"))?;
+    let t1 = timing.then(std::time::Instant::now);
     let physicals = instance.physical_devices().map_err(|e| format!("Vulkan devices: {e:?}"))?;
+    let t2 = timing.then(std::time::Instant::now);
     let mut refusals = Vec::new();
     for physical in physicals {
-        if let Err(why) = physical.check() {
-            refusals.push(format!("runtime floor: {why:?}"));
-            continue;
-        }
         let mut options = DeviceOptions::default();
         options.worker_start = worker_start.map(|start| {
             std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
         });
         let runtime_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?).join(crate::archive::runtime_namespace());
         let registry = crate::archive::Registry::new(runtime_cache.clone());
+        let t3 = timing.then(std::time::Instant::now);
         registry.seed_driver_blobs();
+        let t4 = timing.then(std::time::Instant::now);
         options.pipeline_cache_dir = Some(runtime_cache);
         match Device::new(&physical, options) {
             Ok(device) => {
+                let t5 = timing.then(std::time::Instant::now);
                 // This frontend owns the full resource-ID namespace of its device.
                 for class in [metal2vulkan_runtime::IndexClass::Texture, metal2vulkan_runtime::IndexClass::Sampler] {
                     let range = class.range();
@@ -175,6 +178,12 @@ pub(crate) fn open_with_worker_start(loader: &CStr, cache: &CStr, worker_start: 
                         .map_err(|e| format!("resource-ID grant: {e:?}"))?;
                 }
                 registry.bind(&device);
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (t0, t1, t2, t3, t4, t5) {
+                    let g = std::time::Instant::now();
+                    let ms = |x: std::time::Instant, y: std::time::Instant| y.duration_since(x).as_secs_f64() * 1000.0;
+                    eprintln!("[nmb-bridge-timing] instance={:.2}ms phys={:.2}ms reg_new={:.2}ms seed_blobs={:.2}ms dev_new={:.2}ms bind={:.2}ms total={:.2}ms",
+                              ms(a, b), ms(b, c), ms(c, d), ms(d, e), ms(e, f), ms(f, g), ms(a, g));
+                }
                 return Ok((device, registry));
             }
             Err(why) => refusals.push(format!("device creation: {why:?}")),

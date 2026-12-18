@@ -128,7 +128,7 @@ static std::vector<std::string> libraries(const std::string &listPath, std::stri
     note = line;
     native_prime_inventory_failed = failed + invalid + (inventory ? 0u : 1u);
     for (const char *root : kRoots) {
-        if (!found.empty()) break;
+        if (inventory && !found.empty()) break;
         char *paths[] = {const_cast<char *>(root), nullptr};
         FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nullptr);
         if (!fts) continue;
@@ -443,7 +443,8 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                 report(path, name.UTF8String);
                 error = nil;
                 // Low priority already; a short pause between pipelines keeps the render server's own work ahead.
-                usleep(20000);
+                // Standalone ShaderCacheWorker already runs at nice +10 / QOS_CLASS_BACKGROUND; skip the 20 ms stall.
+                if (!getenv("NATIVE_METAL_PRIMER")) usleep(20000);
             }
         }
     }

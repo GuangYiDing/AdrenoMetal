@@ -138,6 +138,8 @@ pub fn import(root: &Path, name: &str, bytes: &[u8]) -> io::Result<bool> {
     result
 }
 /// Driver blobs are copied before Device::new starts its asynchronous cache seed.
+/// If a local blob already exists but is smaller than the system layer's primed blob,
+/// atomically replace it so apps immediately pick up newly primed Turnip ir3 pipelines.
 pub fn import_blob(root: &Path, name: &str, bytes: &[u8]) -> io::Result<bool> {
     let Some(digest) = name.strip_prefix("pipelines-") else {
         return Ok(false);
@@ -146,7 +148,7 @@ pub fn import_blob(root: &Path, name: &str, bytes: &[u8]) -> io::Result<bool> {
         || !digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || bytes.len() > 32 << 20
+        || bytes.len() > 128 << 20
     {
         return Ok(false);
     }
@@ -157,17 +159,50 @@ pub fn import_blob(root: &Path, name: &str, bytes: &[u8]) -> io::Result<bool> {
             .ok_or_else(|| io::Error::other("cache path is not UTF-8"))?,
         libc::O_RDONLY | libc::O_DIRECTORY,
     )?;
-    let file = match opened(
+    if let Ok(existing) = opened(directory.as_raw_fd(), name, libc::O_RDONLY) {
+        if let Ok(meta) = existing.metadata() {
+            if meta.len() >= bytes.len() as u64 {
+                return Ok(false);
+            }
+        }
+    }
+    static NEXT_BLOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = format!(
+        ".blob-{}-{}",
+        std::process::id(),
+        NEXT_BLOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let file = opened(
         directory.as_raw_fd(),
-        name,
+        &temp,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-    ) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        result => result?,
-    };
-    // No Device uses this new file until this call returns. Failed writes are cache misses.
-    file.write_all_at(bytes, 0)?;
-    Ok(true)
+    )?;
+    // No Device uses this file until this call returns; atomic rename prevents partial reads.
+    let result = (|| {
+        file.write_all_at(bytes, 0)?;
+        let from = CString::new(temp.as_bytes())?;
+        let to = CString::new(name.as_bytes())?;
+        if unsafe {
+            libc::renameat(
+                directory.as_raw_fd(),
+                from.as_ptr(),
+                directory.as_raw_fd(),
+                to.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
+    })();
+    if result.is_err() {
+        if let Ok(temp) = CString::new(temp) {
+            unsafe {
+                libc::unlinkat(directory.as_raw_fd(), temp.as_ptr(), 0);
+            }
+        }
+    }
+    result
 }
 #[cfg(test)]
 mod tests {
@@ -235,6 +270,21 @@ mod tests {
         std::os::unix::fs::symlink(&target, root.join("state")).unwrap();
         assert!(import(&root, &format!("translations/{}", "a".repeat(64)), b"bytes").is_err());
         assert_eq!(std::fs::read(target).unwrap(), b"unchanged");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn import_blob_upgrades_smaller_existing_and_keeps_larger() {
+        let root = std::env::temp_dir().join(format!("nmb-blob-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let name = format!("pipelines-{}", "b".repeat(64));
+        assert!(import_blob(&root, &name, b"small").unwrap());
+        assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"small");
+        // Larger primed system blob atomically replaces stale smaller local blob.
+        assert!(import_blob(&root, &name, b"larger-primed-ir3-blob").unwrap());
+        assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"larger-primed-ir3-blob");
+        // Smaller or equal blob never clobbers a richer local blob.
+        assert!(!import_blob(&root, &name, b"tiny").unwrap());
+        assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"larger-primed-ir3-blob");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

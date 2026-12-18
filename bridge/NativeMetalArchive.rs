@@ -172,7 +172,15 @@ impl Registry {
             let name=entry.file_name(); let Some(name)=name.to_str() else { continue; };
             let Some(digest)=name.strip_prefix("pipelines-") else { continue; };
             if digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { continue; }
-            if let Some(bytes)=system.read(&PathBuf::from(runtime_namespace()).join(name),32<<20) { let _=crate::cache_store::import_blob(&self.cache_root,name,&bytes); }
+            if let Ok(sys_meta) = entry.metadata() {
+                if let Ok(local_meta) = std::fs::metadata(self.cache_root.join(name)) {
+                    if local_meta.len() >= sys_meta.len() {
+                        remaining-=1; if remaining==0 { break; }
+                        continue;
+                    }
+                }
+            }
+            if let Some(bytes)=system.read(&PathBuf::from(runtime_namespace()).join(name),128<<20) { let _=crate::cache_store::import_blob(&self.cache_root,name,&bytes); }
             remaining-=1; if remaining==0 { break; }
         }
     }

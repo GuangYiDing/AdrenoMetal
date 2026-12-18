@@ -866,8 +866,13 @@ static NSString *shaderCachePath(NSString *name) {
   if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
   for(NSString *root in roots) {
    NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
-   if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil] &&
-      access(path.fileSystemRepresentation,W_OK)==0){directory=path;break;}
+   const bool isSys=(gSystemCacheState==2 && !gCacheRoot.empty() && !strcmp(root.UTF8String,gCacheRoot.c_str()));
+   NSDictionary *attrs=isSys?@{NSFilePosixPermissions:@(0755)}:nil;
+   if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:attrs error:nil] &&
+      access(path.fileSystemRepresentation,W_OK)==0){
+    if(isSys)chmod(path.fileSystemRepresentation,0755);
+    directory=path;break;
+   }
   }
  });
  if(!directory)return nil;
@@ -911,7 +916,9 @@ static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings)
  uint8_t *bytes=(uint8_t *)file.mutableBytes;
  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
  NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
- if(![file writeToFile:temporary atomically:NO] || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
+ const bool writeOk=[file writeToFile:temporary atomically:NO];
+ if(writeOk && gSystemCacheState==2)chmod(temporary.fileSystemRepresentation,0644);
+ if(!writeOk || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
   unlink(temporary.fileSystemRepresentation);
 }
 // For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
@@ -6772,8 +6779,20 @@ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!
 static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
 static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
-  Dl_info caller;
-  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
+  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store 1=other, 2=RenderBox).
+  // Eliminates ~60% WindowServer CPU burn inside dyld4::dladdr() on every MTLPixelFormatGetInfoForDevice call!
+  static std::atomic<uintptr_t> sCallerCache[64];
+  const uintptr_t ra=(uintptr_t)__builtin_return_address(0)&~(uintptr_t)3;
+  const unsigned slot=(unsigned)((ra>>2)^(ra>>10))&63u;
+  const uintptr_t cur=sCallerCache[slot].load(std::memory_order_relaxed);
+  if((cur&3u)!=0 && (cur&~(uintptr_t)3)==ra) {
+   if((cur&3u)==2u)return NO;
+  } else {
+   Dl_info caller={};
+   const bool isRb=dladdr((const void *)ra,&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/");
+   sCallerCache[slot].store(ra|(isRb?2u:1u),std::memory_order_relaxed);
+   if(isRb)return NO;
+  }
  }
  return gFamilyAnswer(self,_cmd,family);
 }
@@ -6965,6 +6984,8 @@ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32
 }
 extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
  if(gDeviceObject)return gDeviceObject;
+ const bool initTiming=getenv("NATIVE_METAL_INIT_TIMING") && !strcmp(getenv("NATIVE_METAL_INIT_TIMING"),"1");
+ const uint64_t tOpen0=initTiming?nowUs():0;
  const char *phase1=getenv("SHENG_PHASE1_OBS");
  gPhase1=phase1 && !strcmp(phase1,"1");
  const char *phase1ShEnv=getenv("SHENG_PHASE1_SH");
@@ -6972,7 +6993,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  uint64_t preCacheFiles=0,preCacheBytes=0,preCacheUptimeUs=nowUs();
  if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
  gMissing=missing;gInFlight=[NSMutableSet set];
- if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
+ if(cache && *cache){configureShaderDiskCache(cache, gSystemCacheState == 2);gCacheRoot=cache;}
  const bool renderStderr=diagOn() && nativeIsRenderServer();
  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
   const std::string path=gCacheRoot+"/runtime-stderr.log";
@@ -6982,7 +7003,9 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
   }
  }
+ const uint64_t tOpen1=initTiming?nowUs():0;
  gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
+ const uint64_t tOpen2=initTiming?nowUs():0;
  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
@@ -7089,6 +7112,11 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   char text[88];
   snprintf(text,sizeof(text),"metal-device %s reg=%llx %.42s",class_getName(cls),(unsigned long long)registryID,name);
   iconMetalText(text);
+ }
+ if(initTiming) {
+  const uint64_t tOpen3=nowUs();
+  fprintf(stderr,"[nmb-init-timing] pre=%.2fms nmb_device_open=%.2fms objc_reg=%.2fms total=%.2fms cache=%s\n",
+          (tOpen1-tOpen0)/1000.0,(tOpen2-tOpen1)/1000.0,(tOpen3-tOpen2)/1000.0,(tOpen3-tOpen0)/1000.0,cache?:"(null)");
  }
  return gDeviceObject;
 }

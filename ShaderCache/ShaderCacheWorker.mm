@@ -84,6 +84,10 @@ int main(int argc, const char **argv) {
             ? "/System/Library/Extensions/NativeAdrenoMetal.primelist"
             : "/Library/GPUBundles/NativeAdrenoMetal.primelist";
         prime::run(device, SCStorage.fileSystemRepresentation, 0, primeList, true);
+        // Ensure the 250 ms nmb-cache-publish thread flushes permissions on the final batch
+        // and that the system ir3 disk-cache directory stays world-traversable (0755).
+        usleep(400000);
+        configureShaderDiskCache(SCStorage.fileSystemRepresentation, true);
         activity.end();
         fprintf(stderr, "Shader Cache - restored normal idle sleep policy\n");
         saveState(prime::stopping() ? @"stopped" : native_prime_pass_complete == 1 ? @"complete" : @"incomplete");

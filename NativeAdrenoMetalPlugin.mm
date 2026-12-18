@@ -119,19 +119,30 @@ static const char *bootArgToken(const char *args, const char *prefix) {
         if (at == args || at[-1] == ' ') return at;
     return nullptr;
 }
+static const char *cachedBootArgs() {
+    static char args[2048] = {};
+    static bool loaded = false;
+    static bool ok = false;
+    if (!loaded) {
+        size_t size = sizeof args - 1;
+        ok = (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0);
+        if (!ok) args[0] = 0;
+        else args[sizeof args - 1] = 0;
+        loaded = true;
+    }
+    return ok ? args : nullptr;
+}
 static bool bootArgSet(const char *key) {
-    char args[1100] = {};
-    size_t size = sizeof args - 1;
-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
+    const char *args = cachedBootArgs();
+    if (!args) return false;
     const char *at = bootArgToken(args, key);
     const size_t length = strlen(key);
     return at && (at[length] == 0 || at[length] == ' ');
 }
 static bool bootArgValue(const char *prefix, char *out, size_t outCap) {
     if (!out || outCap < 2) return false;
-    char args[1100] = {};
-    size_t size = sizeof args - 1;
-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
+    const char *args = cachedBootArgs();
+    if (!args) return false;
     const char *at = bootArgToken(args, prefix);
     if (!at) return false;
     const char *val = at + strlen(prefix);

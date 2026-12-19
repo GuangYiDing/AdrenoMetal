@@ -213,10 +213,15 @@ int main(int argc,char **argv) {@autoreleasepool {
   pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
   pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
   auto e=[cb renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipeline];
-  MTLViewport vp[2]={{0,0,8,8,0,1},{4,0,4,8,0,1}};MTLScissorRect sc[2]={{0,0,8,8},{4,2,4,4}};
+  MTLViewport vp[2]={{0,0,8,8,0,1},{4,0,4,8,-1,1}};MTLScissorRect sc[2]={{0,0,8,8},{4,2,4,4}};
   [e setViewports:vp count:2];[e setScissorRects:sc count:2];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
   auto pixels=readback(dev,cb,target);CHECK(finish(cb));
   for(unsigned y=0;y<8;y++)for(unsigned x=0;x<8;x++)CHECK(((const uint32_t *)pixels.contents)[y*8+x]==(x>=4 && y>=2 && y<6?0xff0000ffu:0));
+  // Finite viewport depth ranges outside [0, 1] (e.g. OpenGL-ported -1..1) must clamp cleanly rather than refuse the command buffer.
+  auto cb2=[queue commandBuffer];
+  auto e2=[cb2 renderCommandEncoderWithDescriptor:pass];[e2 setRenderPipelineState:pipeline];
+  [e2 setViewport:(MTLViewport){0,0,8,8,-1.0,2.0}];[e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e2 endEncoding];
+  CHECK(finish(cb2));
  }
  // A zero-length compressed input infers its layout size and retains the deallocator.
  auto compressed=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_4x4_LDR width:4 height:4 mipmapped:NO];

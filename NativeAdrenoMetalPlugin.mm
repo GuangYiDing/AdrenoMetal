@@ -433,7 +433,8 @@ static id deviceForPort(unsigned port) {
         else unsetenv("TU_DARWIN_BO_CACHE_MAX_BO_MB");
         if (bootArgValue("tu-bo-cache-max-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_MB", m6Val, 1);
         else unsetenv("TU_DARWIN_BO_CACHE_MAX_MB");
-        // tu-autotune=0..4: M5.0 promoted default ON = profiled (tu-autotune=1); =0 restores legacy bandwidth mode.
+        // tu-autotune=0..4: M5.0 default ON = profiled (tu-autotune=1); Phase 3 T-3.2a E3 falsified prefer_gmem (tu-autotune=4)
+        // under tu-cb=0 (raised active gx_on=1 GPU MHz across all 3 workloads with no unconfounded power win); =4 kept opt-in.
         unsetenv("TU_AUTOTUNE_ALGO");
         unsetenv("TU_AUTOTUNE_FLAGS");
         if (bootArgSet("tu-autotune=0")) {
@@ -476,6 +477,13 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
         if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
         else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+        // Phase 3 T-3.1: bounded (<= 32 pending, immediate memory-pressure flush) IOSurface import grace cache
+        // default 500 ms in render server (m2v-hold-grace-ms=0 kill-switch preserved).
+        if (bootArgValue("m2v-hold-grace-ms=", m6Val, sizeof m6Val)) setenv("NATIVE_METAL_HOLD_GRACE_MS", m6Val, 1);
+        else if (nativeIsRenderServer()) setenv("NATIVE_METAL_HOLD_GRACE_MS", "500", 1);
+        else unsetenv("NATIVE_METAL_HOLD_GRACE_MS");
+        if (bootArgSet("m2v-surf-stats=1")) setenv("NATIVE_METAL_SURF_STATS", "1", 1);
+        else unsetenv("NATIVE_METAL_SURF_STATS");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {

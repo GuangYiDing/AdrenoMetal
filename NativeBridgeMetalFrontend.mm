@@ -7164,6 +7164,13 @@ static void renderWorkerStart() {
  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
  renderWorkers().add();
 }
+static void appWorkerStart() {
+ // Non-WindowServer Metal apps also rely on m2v-submit/m2v-complete (and Turnip's
+ // inherited-QoS fence watcher) to keep the GPU fed under 8-core CPU saturation.
+ // Promote them to USER_INTERACTIVE without WindowServer RT-policy adoption so
+ // low-CPU GPU workers preempt saturated CPU threads instead of starving at PRI 31T.
+ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+}
 extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
  if(gDeviceObject)return false;
  nmb_cache_readable_by_all(writer);
@@ -7195,7 +7202,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   }
  }
  const uint64_t tOpen1=initTiming?nowUs():0;
- gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
+ gDevice=nmb_device_open_with_worker_start(loader,cache,nativeIsRenderServer()?renderWorkerStart:appWorkerStart);
  const uint64_t tOpen2=initTiming?nowUs():0;
  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
  if(diagOn() && loader) {

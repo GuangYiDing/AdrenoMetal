@@ -477,6 +477,15 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
         if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
         else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+        // Track A P0-A: route SimdMatrix compute kernels on Cluster32 (wave64) to Tier::Emulated workgroup exchange
+        // (preventing Turnip ir3_lower_subgroups dynamic-shuffle loops & ir3_ra.c:2885 crash).
+        // Per E3 hardware A/B on Adreno 829, Apple7 Tier::Emulated (74 bar.g/K-step) regressed MPS MatMul
+        // (0.04/0.03 vs 0.18/0.30 TFLOPS on Apple3), so Apple4..7 for MPSCore defaults OFF (opt-in via
+        // m2v-mps-apple7=1 or METAL2VULKAN_MPS_APPLE7=1) while keeping Tier::Emulated crash-guard ON.
+        if (bootArgSet("m2v-matrix-emulated=0")) setenv("METAL2VULKAN_MATRIX_EMULATED", "0", 1);
+        else setenv("METAL2VULKAN_MATRIX_EMULATED", "1", 0);
+        if (bootArgSet("m2v-mps-apple7=1")) setenv("METAL2VULKAN_MPS_APPLE7", "1", 1);
+        else setenv("METAL2VULKAN_MPS_APPLE7", "0", 0);
         // Phase 3 T-3.1: bounded (<= 32 pending, immediate memory-pressure flush) IOSurface import grace cache
         // default 500 ms in render server (m2v-hold-grace-ms=0 kill-switch preserved).
         if (bootArgValue("m2v-hold-grace-ms=", m6Val, sizeof m6Val)) setenv("NATIVE_METAL_HOLD_GRACE_MS", m6Val, 1);

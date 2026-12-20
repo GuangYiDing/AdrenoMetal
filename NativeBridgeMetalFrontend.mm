@@ -6964,26 +6964,41 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
 static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
 static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
 static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
+static bool mpsApple7Enabled() {
+ static const bool on=[]() {
+  const char *v=getenv("METAL2VULKAN_MPS_APPLE7");
+  return v && strcmp(v,"1")==0;
+ }();
+ return on;
+}
 static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
-  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store 1=other, 2=withhold).
+  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store:
+  // 1=other, 2=withhold Apple3+ for RenderBox/WeatherUI, 3=grant Apple4..7 for MPSCore).
   // Eliminates ~60% WindowServer CPU burn inside dyld4::dladdr() on every MTLPixelFormatGetInfoForDevice call!
   // Also withhold Apple3 (1003) from WeatherUI.framework: MetalDeviceInfo's supportXR10/supportXR10ForDevice: checks
   // supportsFamily:MTLGPUFamilyApple3 instead of supportsExtendedXR10Formats, causing CLKUIMetalQuadView (MoonView)
   // to pass MTLPixelFormatBGR10_XR_sRGB (555) to CAMetalLayer and crash with CAMetalLayerInvalid.
+  // Grant Apple4..7 (1004..1007) strictly to MPSCore.framework so MPSMatrixMultiplication selects TGMEM-tiled
+  // MatrixMultiplyNNA14 kernels (lowered via Tier::Emulated on Adreno) instead of zero-TGMEM Apple1..3 kernels.
   static std::atomic<uintptr_t> sCallerCache[64];
   const uintptr_t ra=(uintptr_t)__builtin_return_address(0)&~(uintptr_t)3;
   const unsigned slot=(unsigned)((ra>>2)^(ra>>10))&63u;
   const uintptr_t cur=sCallerCache[slot].load(std::memory_order_relaxed);
-  if((cur&3u)!=0 && (cur&~(uintptr_t)3)==ra) {
-   if((cur&3u)==2u)return NO;
-  } else {
+  uintptr_t tag=cur&3u;
+  if(tag==0u || (cur&~(uintptr_t)3)!=ra) {
    Dl_info caller={};
-   const bool withhold=dladdr((const void *)ra,&caller) && caller.dli_fname &&
-    (strstr(caller.dli_fname,"/RenderBox.framework/") || strstr(caller.dli_fname,"/WeatherUI.framework/"));
-   sCallerCache[slot].store(ra|(withhold?2u:1u),std::memory_order_relaxed);
-   if(withhold)return NO;
+   tag=1u;
+   if(dladdr((const void *)ra,&caller) && caller.dli_fname) {
+    if(strstr(caller.dli_fname,"/RenderBox.framework/") || strstr(caller.dli_fname,"/WeatherUI.framework/"))
+     tag=2u;
+    else if(strstr(caller.dli_fname,"/MPSCore.framework/"))
+     tag=3u;
+   }
+   sCallerCache[slot].store(ra|tag,std::memory_order_relaxed);
   }
+  if(tag==2u)return NO;
+  if(tag==3u && family>=1004 && family<=1007 && mpsApple7Enabled())return YES;
  }
  return gFamilyAnswer(self,_cmd,family);
 }

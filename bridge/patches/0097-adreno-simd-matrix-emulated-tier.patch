@@ -1,0 +1,83 @@
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 5180d9a..6352a59 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1711,7 +1711,17 @@ fn finish(
+         && !quad_free
+         && widest_pin == simd::WidestPin::Weighed
+         && simd::widest_pin(&cx, m)?;
+-    let mut tier = if variant || lockstep || widest {
++    let matrix_emu = !variant
++        && !lockstep
++        && !quad_free
++        && !widest
++        && !cx.inputs.partial_threadgroups
++        && !(cx.inputs.flat_grid && cx.inputs.call_threadgroups)
++        && stage == Stage::Kernel
++        && cx.families.simd.has_matrix
++        && simd::matrix_emulated_enabled()
++        && subgroup::tier(&cx.simd, stage, model) == Ok(Tier::Cluster32);
++    let mut tier = if variant || lockstep || widest || matrix_emu {
+         if variant {
+             cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
+         }
+@@ -1750,8 +1760,9 @@ fn finish(
+             // The emulated tier's exchange carries its own active flags.
+             Ok(()) => cx.families.simd.partly_live.clear(),
+             // A kernel the emulated tier refuses, which changed nothing, keeps its `Direct` tier
+-            // where only the widest mode chose emulation.
++            // where only the widest mode chose emulation, or `Cluster32` where matrix emulation did.
+             Err(Error::Unsupported(_)) if widest => tier = Tier::Direct,
++            Err(Error::Unsupported(_)) if matrix_emu => tier = Tier::Cluster32,
+             Err(e) => return Err(e),
+         }
+         cx.families.simd.widest_pin = widest && tier == Tier::Emulated;
+diff --git a/crates/metal2vulkan/src/lower/simd/matrix.rs b/crates/metal2vulkan/src/lower/simd/matrix.rs
+index 2eec18c..75fc2a0 100644
+--- a/crates/metal2vulkan/src/lower/simd/matrix.rs
++++ b/crates/metal2vulkan/src/lower/simd/matrix.rs
+@@ -395,6 +395,9 @@ pub(super) fn select(
+     simd.direct_ops = simd.direct_ops.union(ops);
+     simd.cluster_ops = simd.cluster_ops.union(ops);
+     simd.groups = true;
++    if matches!(s, MatrixStrategy::Mac(_)) {
++        simd.has_matrix = true;
++    }
+     Ok(s)
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
+index 9af017c..780db20 100644
+--- a/crates/metal2vulkan/src/lower/simd/mod.rs
++++ b/crates/metal2vulkan/src/lower/simd/mod.rs
+@@ -396,6 +396,16 @@ pub struct SimdPlan {
+     /// `Direct` tier pins no size and takes its quads from the subgroup at the size the device
+     /// gives (`subgroup::quad_requirement`).
+     pub quad_free: bool,
++    /// Some operation in the kernel is a simdgroup-matrix multiply-accumulate (`MultiplyAccumulate8x8`).
++    pub(crate) has_matrix: bool,
++}
++
++/// Opt-in env kill-switch (`METAL2VULKAN_MATRIX_EMULATED=1`, default OFF): route `SimdMatrix`
++/// compute kernels on `Cluster32` (wave64/128) devices to `Tier::Emulated` workgroup-memory
++/// exchange instead of dynamic-index `OpGroupNonUniformShuffle` (which Turnip `ir3_lower_subgroups`
++/// expands into `while (!vote_all(done))` loops that crash `ir3_ra.c:2885` on Adreno 829).
++pub(crate) fn matrix_emulated_enabled() -> bool {
++    std::env::var_os("METAL2VULKAN_MATRIX_EMULATED").as_deref() == Some(std::ffi::OsStr::new("1"))
+ }
+ 
+ /// Whether every cross-lane operation of a function stays inside its quad: some group operation,
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 1fb101f..2623f9b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -193,6 +193,9 @@ pub fn function_key(
+     if inputs.emulated_simdgroups {
+         h.bytes(b"emulated-simdgroups");
+     }
++    if crate::lower::simd::matrix_emulated_enabled() {
++        h.bytes(b"matrix-emulated");
++    }
+     if inputs.one_row {
+         h.bytes(b"one-row");
+     }

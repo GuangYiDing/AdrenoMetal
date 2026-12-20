@@ -15,6 +15,7 @@
 #include <os/log.h>
 #include "NativeRenderServer.h"
 #include "SharedShaderCache.h"
+#include "SandboxShaderPack.h"
 #include <pthread.h>
 #include <thread>
 #include <dlfcn.h>
@@ -273,8 +274,14 @@ static id clientDevice(unsigned port) {
         // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
         // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
         // limit within seconds).
-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
+        if (i == 0) {
+            strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]);
+            if (!sandboxpack::sandboxAllowsWrite(candidates[i])) continue;
+            mkdir(candidates[i], 0700);
+            strlcat(candidates[i], "/", sizeof candidates[i]);
+        }
         if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
+        if (!sandboxpack::sandboxAllowsWrite(candidates[i])) continue;
         mkdir(candidates[i], 0700);
         if (access(candidates[i], W_OK) != 0) continue;
         ++usable;
@@ -285,6 +292,22 @@ static id clientDevice(unsigned port) {
             lastError = "exception";
         }
         if (!device && !lastError[0]) lastError = nmb_last_error();
+    }
+    if (!device && !usable) {
+        const std::string sandboxDir = sandboxpack::findSandboxMetalCacheDir("opd_m2v", "functions0.data");
+        if (!sandboxDir.empty()) {
+            setenv("METAL2VULKAN_SANDBOX_METAL_CACHE", "1", 1);
+            @try {
+                device = native_bridge_metal_open(turnip, sandboxDir.c_str(), registryID, nullptr);
+            } @catch (NSException *exception) {
+                device = nil;
+                lastError = "exception";
+            }
+            if (!device) {
+                unsetenv("METAL2VULKAN_SANDBOX_METAL_CACHE");
+                if (!lastError[0]) lastError = nmb_last_error();
+            }
+        }
     }
     if (!device && !usable) {
         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);

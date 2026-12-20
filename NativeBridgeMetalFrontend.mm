@@ -60,6 +60,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
 #include <sys/stat.h>
 #include "bridge/NativeMetalObjects.h"
 #include "SharedShaderCache.h"
+#include "SandboxShaderPack.h"
 #include "QueuePriority.h"
 #include "RenderWorkerScheduling.h"
 #include "NativeBridgeMetalFrontend.h"
@@ -842,15 +843,30 @@ static std::string gSystemCacheText;
 static std::atomic<uint64_t> gCompileSystem;
 struct NBShaderCacheHeader {uint32_t magic,warningBytes;uint64_t metallibBytes;unsigned char digest[CC_SHA256_DIGEST_LENGTH];};
 static const uint32_t kNBShaderCacheMagic=0x3143534e;   // "NSC1"
-static NSString *shaderCacheName(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request) {
+static void shaderCacheDigest(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request,uint8_t out[CC_SHA256_DIGEST_LENGTH]) {
  CC_SHA256_CTX context;CC_SHA256_Init(&context);
  CC_SHA256_Update(&context,uuid,16);CC_SHA256_Update(&context,&type,sizeof type);
  CC_SHA256_Update(&context,request.data(),(CC_LONG)request.size());
- unsigned char key[CC_SHA256_DIGEST_LENGTH];CC_SHA256_Final(key,&context);
+ CC_SHA256_Final(out,&context);
+}
+static NSString *shaderCacheName(const uint8_t key[CC_SHA256_DIGEST_LENGTH]) {
  char name[2*CC_SHA256_DIGEST_LENGTH+8];
  for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)snprintf(name+2*i,3,"%02x",key[i]);
  strlcat(name,".reply",sizeof name);
  return @(name);
+}
+static sandboxpack::ShaderPackStore *sandboxShaderPack() {
+ static sandboxpack::ShaderPackStore *store=nullptr;
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
+  const std::string dir=sandboxpack::findSandboxMetalCacheDir("opd_nsc1","libraries.data");
+  if(dir.empty())return;
+  auto *candidate=new sandboxpack::ShaderPackStore(dir);
+  if(candidate->openAndLoad())store=candidate;
+  else delete candidate;
+ });
+ return store;
 }
 static NSString *shaderCachePath(NSString *name) {
  static NSString *directory;
@@ -866,6 +882,8 @@ static NSString *shaderCachePath(NSString *name) {
   if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
   for(NSString *root in roots) {
    NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
+   const std::string probe=std::string(path.fileSystemRepresentation)+"/.write-probe";
+   if(!sandboxpack::sandboxAllowsWrite(probe))continue;
    const bool isSys=(gSystemCacheState==2 && !gCacheRoot.empty() && !strcmp(root.UTF8String,gCacheRoot.c_str()));
    NSDictionary *attrs=isSys?@{NSFilePosixPermissions:@(0755)}:nil;
    if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:attrs error:nil] &&
@@ -891,11 +909,20 @@ static bool shaderCacheDecode(NSData *file,NSData **metallib,NSString **warnings
  *metallib=[NSData dataWithBytes:payload+header.warningBytes length:(NSUInteger)header.metallibBytes];
  return true;
 }
-// The reply at `path` in this process's directory, else the one of that name the system layer holds (the render server's, read by
-// the layer's owner and mode rules), checked the same way: a reply the layer holds is one this process does not compile.
-static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSString **warnings) {
+// The reply at `path` in this process's directory, else the sandbox-native Metal pack (libraries.data/list), else the system layer.
+static bool shaderCacheRead(NSString *path,NSString *name,const uint8_t key[CC_SHA256_DIGEST_LENGTH],NSData **metallib,NSString **warnings) {
  NSData *file=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]:nil;
  if(shaderCacheDecode(file,metallib,warnings))return true;
+ if(!path && !getenv("NATIVE_METAL_NO_SHADER_CACHE")) {
+  if(auto *pack=sandboxShaderPack()) {
+   std::vector<uint8_t> packedLib;std::string packedWarn;
+   if(pack->read(key,packedLib,packedWarn)) {
+    *warnings=packedWarn.empty()?nil:[[NSString alloc] initWithBytes:packedWarn.data() length:packedWarn.size() encoding:NSUTF8StringEncoding];
+    *metallib=[NSData dataWithBytes:packedLib.data() length:packedLib.size()];
+    return true;
+   }
+  }
+ }
  if(gSystemCacheState!=1 || getenv("NATIVE_METAL_NO_SHADER_CACHE"))return false;
  size_t length=0;
  uint8_t *bytes=nmb_system_cache_read([@"native-metal-shaders/" stringByAppendingString:name].UTF8String,256u<<20,&length);
@@ -905,8 +932,17 @@ static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSSt
  if(good)gCompileSystem++;
  return good;
 }
-static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings) {
- if(!path || !metallib.length)return;
+static void shaderCacheWrite(NSString *path,const uint8_t key[CC_SHA256_DIGEST_LENGTH],NSData *metallib,NSString *warnings) {
+ if(!metallib.length)return;
+ if(!path) {
+  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
+  if(auto *pack=sandboxShaderPack()) {
+   NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
+   (void)pack->write(key,(const uint8_t *)metallib.bytes,metallib.length,
+                     warned.length?(const char *)warned.bytes:nullptr,warned.length);
+  }
+  return;
+ }
  NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
  NBShaderCacheHeader header={kNBShaderCacheMagic,(uint32_t)warned.length,metallib.length,{}};
  NSMutableData *file=[NSMutableData dataWithCapacity:sizeof header+warned.length+metallib.length];
@@ -925,13 +961,62 @@ static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings)
 // and refused.
 static char gCompilerLoaded[16]="untried";
 static std::atomic<uint32_t> gStitchMade,gStitchFailed;
+static constexpr size_t kCodeGenPoolSize=4;
+struct NBCodeGenSlot {
+ std::mutex lock;
+ void *service=nullptr;
+};
+struct NBInFlightCompile {
+ std::mutex lock;
+ std::condition_variable cv;
+ bool done=false;
+ NSData *metallib=nil;
+ NSString *warnings=nil;
+ NSString *failure=nil;
+};
+struct NBCodeGenRuntimeState {
+ NBCodeGenSlot pool[kCodeGenPoolSize];
+ std::mutex createMu;
+ std::atomic<uint32_t> nextSlot{0};
+ std::mutex inflightMu;
+ std::unordered_map<std::array<uint8_t,32>,std::shared_ptr<NBInFlightCompile>,sandboxpack::KeyHash> inflight;
+};
+struct NBInFlightGuard {
+ NBCodeGenRuntimeState *state;
+ std::array<uint8_t,32> key;
+ std::shared_ptr<NBInFlightCompile> entry;
+ bool committed=false;
+ ~NBInFlightGuard() {
+  if(committed)return;
+  {
+   std::lock_guard<std::mutex> lk(entry->lock);
+   if(!entry->done) {
+    entry->failure=@"the Metal compiler aborted unexpectedly";
+    entry->done=true;
+   }
+  }
+  entry->cv.notify_all();
+  std::lock_guard<std::mutex> g(state->inflightMu);
+  state->inflight.erase(key);
+ }
+ void finish(NSData *lib,NSString *warn,NSString *fail) {
+  {
+   std::lock_guard<std::mutex> lk(entry->lock);
+   entry->metallib=lib;entry->warnings=warn;entry->failure=fail;entry->done=true;
+  }
+  entry->cv.notify_all();
+  {std::lock_guard<std::mutex> g(state->inflightMu);state->inflight.erase(key);}
+  committed=true;
+ }
+};
 static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
- static void *service;
+ static void *(*createFn)(const char *);
  static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
  static unsigned char compilerUuid[16];
  static dispatch_once_t once;
- static std::mutex lock;
+ static NBCodeGenRuntimeState *rtState=nullptr;
  dispatch_once(&once,^{
+  rtState=new NBCodeGenRuntimeState();
   static const char kFramework[]="/System/Library/PrivateFrameworks/MTLCompiler.framework";
   // The top-level path, then the version the framework's own Current link names (macOS), then the highest version directory: iOS 27
   // ships the framework with no top-level link and no Current (Versions/32023 and 32024 in the shared cache, each directory holding only
@@ -976,9 +1061,9 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
   const size_t versions=path.find("/Versions/");
   strlcpy(gCompilerLoaded,!library?"none":versions==std::string::npos?"top":path.substr(versions+10,path.rfind('/')-versions-10).c_str(),
           sizeof gCompilerLoaded);
-  void *(*create)(const char *)=library?(void *(*)(const char *))dlsym(library,"MTLCodeGenServiceCreate"):nullptr;
+  createFn=library?(void *(*)(const char *))dlsym(library,"MTLCodeGenServiceCreate"):nullptr;
   build=library?(void (*)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply))dlsym(library,"MTLCodeGenServiceBuildRequest"):nullptr;
-  service=create && build?create("native-metal"):nullptr;
+  if(createFn && build)rtState->pool[0].service=createFn("native-metal");
   Dl_info info;
   if(build && dladdr((const void *)build,&info) && info.dli_fbase) {
    const mach_header_64 *header=(const mach_header_64 *)info.dli_fbase;
@@ -987,22 +1072,73 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
     if(((const load_command *)command)->cmd==LC_UUID){memcpy(compilerUuid,((const uuid_command *)command)->uuid,16);break;}
   }
  });
- if(!service){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
- NSString *cachedName=shaderCacheName(compilerUuid,type,request);
+ if(!rtState || !rtState->pool[0].service || !build){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
+ uint8_t keyBytes[CC_SHA256_DIGEST_LENGTH];
+ shaderCacheDigest(compilerUuid,type,request,keyBytes);
+ NSString *cachedName=shaderCacheName(keyBytes);
  NSString *cached=shaderCachePath(cachedName);
  NSData *kept=nil;NSString *keptWarnings=nil;
- if(shaderCacheRead(cached,cachedName,&kept,&keptWarnings)) {
+ if(shaderCacheRead(cached,cachedName,keyBytes,&kept,&keptWarnings)) {
   gCompileCached++;
   *warnings=keptWarnings;*failure=nil;
   return kept;
  }
+ // Singleflight: coalesce concurrent identical compiles within this process so duplicate requests wait instead of recompiling.
+ std::array<uint8_t,32> keyArr;
+ memcpy(keyArr.data(),keyBytes,32);
+ std::shared_ptr<NBInFlightCompile> entry;
+ bool leader=false;
+ {
+  std::lock_guard<std::mutex> g(rtState->inflightMu);
+  auto it=rtState->inflight.find(keyArr);
+  if(it!=rtState->inflight.end()) {
+   entry=it->second;
+  } else {
+   entry=std::make_shared<NBInFlightCompile>();
+   rtState->inflight[keyArr]=entry;
+   leader=true;
+  }
+ }
+ if(!leader) {
+  std::unique_lock<std::mutex> lk(entry->lock);
+  entry->cv.wait(lk,[&]{return entry->done;});
+  if(!entry->failure && entry->metallib)gCompileCached++;
+  *warnings=entry->warnings;*failure=entry->failure;
+  return entry->failure?nil:entry->metallib;
+ }
+ NBInFlightGuard guard{rtState,keyArr,entry,false};
+ // Re-check disk cache once elected leader in case an earlier leader just finished writing.
+ if(shaderCacheRead(cached,cachedName,keyBytes,&kept,&keptWarnings)) {
+  guard.finish(kept,keptWarnings,nil);
+  gCompileCached++;
+  *warnings=keptWarnings;*failure=nil;
+  return kept;
+ }
+ // Bounded concurrent compiler pool (4 independent MTLCodeGenService instances, each guarded by its own mutex).
+ size_t slotIdx=rtState->nextSlot.fetch_add(1,std::memory_order_relaxed)%kCodeGenPoolSize;
+ std::unique_lock<std::mutex> slotGuard;
+ for(size_t attempt=0;attempt<kCodeGenPoolSize;attempt++) {
+  const size_t cand=(slotIdx+attempt)%kCodeGenPoolSize;
+  std::unique_lock<std::mutex> tryLk(rtState->pool[cand].lock,std::try_to_lock);
+  if(tryLk.owns_lock()){slotIdx=cand;slotGuard=std::move(tryLk);break;}
+ }
+ if(!slotGuard.owns_lock())slotGuard=std::unique_lock<std::mutex>(rtState->pool[slotIdx].lock);
+ if(!rtState->pool[slotIdx].service && createFn) {
+  std::lock_guard<std::mutex> cg(rtState->createMu);
+  rtState->pool[slotIdx].service=createFn("native-metal");
+ }
+ if(!rtState->pool[slotIdx].service && slotIdx!=0) {
+  slotGuard.unlock();
+  slotIdx=0;
+  slotGuard=std::unique_lock<std::mutex>(rtState->pool[0].lock);
+ }
+ void *svc=rtState->pool[slotIdx].service;
  __block NSData *metallib=nil;
  __block NSString *warned=nil,*message=nil;
  __block bool called=false;
  {
-  std::lock_guard<std::mutex> guard(lock);
   const uint64_t compileBegan=nowUs();
-  onLargeStack(^{build(service,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
+  onLargeStack(^{build(svc,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
    called=true;
    uint32_t header=0,warning=0;
    if(reply && length>=16){memcpy(&header,(const uint8_t *)reply+8,4);memcpy(&warning,(const uint8_t *)reply+12,4);}
@@ -1015,9 +1151,11 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
   });});
   gTimeCompile.add(compileBegan);
  }
+ slotGuard.unlock();
  if(!called)message=@"the Metal compiler did not answer";
+ if(!message)shaderCacheWrite(cached,keyBytes,metallib,warned);
+ guard.finish(metallib,warned,message);
  *warnings=warned;*failure=message;
- if(!message)shaderCacheWrite(cached,metallib,warned);
  return message?nil:metallib;
 }
 // Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments
@@ -1075,7 +1213,13 @@ static NSString *compileArguments(MTLCompileOptions *options) {
  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
  }];
- [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
+ static NSString *cachedModCache=nil;
+ static dispatch_once_t modCacheOnce;
+ dispatch_once(&modCacheOnce,^{
+  const std::string modDir=sandboxpack::findModuleCacheDir();
+  cachedModCache=!modDir.empty()?@(modDir.c_str()):[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"];
+ });
+ [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:cachedModCache])];
  return [arguments componentsJoinedByString:@" "];
 }
 static NSError *nbError(NSString *why) {

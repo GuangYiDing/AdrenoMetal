@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <string>
+#include <limits.h>
 #include <pwd.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -72,6 +73,21 @@ inline std::string writerDirectory() {
 inline void configureShaderDiskCache(const std::string &root, bool readableByAll = false) {
     if (root.empty()) return;
     const std::string ir3 = root + "/ir3";
+    if (sandbox_check(getpid(), nullptr, 0) == 1) {
+        // On macOS 27, sandbox_check(SANDBOX_FILTER_PATH) requires an existing canonical path.
+        // Check ir3 if it exists, otherwise root; require both file-write-create and file-write-data
+        // so WindowServer (/private/var/tmp/NativeAdrenoMetal.cache) keeps ir3 enabled while
+        // restricted GPU sandboxes (Chromium gpu.sb, which deny file-write-data on dirs) disable cleanly.
+        struct stat stCheck = {};
+        const std::string &target = (stat(ir3.c_str(), &stCheck) == 0) ? ir3 : root;
+        char resolved[PATH_MAX];
+        const char *canon = realpath(target.c_str(), resolved) ? resolved : target.c_str();
+        if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, canon) != 0 ||
+            sandbox_check(getpid(), "file-write-data", 1 | 0x40000000, canon) != 0) {
+            setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
+            return;
+        }
+    }
     const mode_t mode = readableByAll ? 0755 : 0700;
     mkdir(ir3.c_str(), mode);
     if (readableByAll) {
@@ -81,5 +97,9 @@ inline void configureShaderDiskCache(const std::string &root, bool readableByAll
             chmod(ir3.c_str(), 0755);
         }
     }
-    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
+    if (access(ir3.c_str(), W_OK) == 0) {
+        setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
+    } else {
+        setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
+    }
 }

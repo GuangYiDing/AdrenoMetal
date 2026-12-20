@@ -1,0 +1,450 @@
+Add METAL2VULKAN_SANDBOX_METAL_CACHE=1 single-directory packed cache mode
+using functions0.data(.tmp) (serialized by functions0.list flock with
+fail-closed locking and double-checked removal) for VkPipelineCache blobs
+and functions1.data (M2V2, runtime-tagged, torn-tail healing,
+upgrade-reclaiming) for translations/renders, matching Apple's Metal
+Seatbelt allowlist (Chromium gpu.sb, WebKit GPU sandbox, App Sandbox).
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index c713432..e72e587 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -128,7 +128,284 @@ use crate::pipeline::VariantRefusal;
+ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+-use std::collections::VecDeque;
++use std::collections::{HashMap, VecDeque};
++
++/// True when the frontend opened a single-level com.apple.metal/<subdir>/ cache directory
++/// whose Seatbelt profile (Chromium gpu.sb, WebKit GPU sandbox, App Sandbox) permits only
++/// `functions[0-9]*.data(.tmp)?` and `functions[0-9]*.list(.tmp)?` filenames.
++fn sandbox_pack_mode() -> bool {
++    std::env::var_os("METAL2VULKAN_SANDBOX_METAL_CACHE").is_some_and(|v| v == "1")
++}
++
++/// 32-bit fingerprint of the bridge runtime ID (NMB_RUNTIME_ID) so local patches that do not
++/// bump upstream SEMANTICS_VERSION still invalidate & reclaim stale sandbox pack entries.
++fn sandbox_runtime_tag() -> u32 {
++    match std::env::var("METAL2VULKAN_SANDBOX_RUNTIME_ID") {
++        Ok(s) if !s.is_empty() => (checksum(s.as_bytes()) & 0xffff_ffff) as u32,
++        _ => 0,
++    }
++}
++
++fn lock_ex_retry(file: &File) -> io::Result<()> {
++    loop {
++        match file.lock() {
++            Ok(()) => return Ok(()),
++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++    }
++}
++
++fn lock_sh_retry(file: &File) -> io::Result<()> {
++    loop {
++        match file.lock_shared() {
++            Ok(()) => return Ok(()),
++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++    }
++}
++
++/// Inter-process lock guarding `functions0.data` / `functions0.data.tmp` using the Seatbelt-allowed
++/// `functions0.list` file (never unlinked or renamed).
++struct SandboxBlobLock(File);
++impl SandboxBlobLock {
++    fn acquire(dir: &Path, exclusive: bool) -> Option<Self> {
++        let lock_path = dir.join("functions0.list");
++        let file = File::options()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .open(&lock_path)
++            .ok()?;
++        let locked = if exclusive {
++            lock_ex_retry(&file)
++        } else {
++            lock_sh_retry(&file)
++        };
++        locked.ok()?;
++        Some(Self(file))
++    }
++}
++impl Drop for SandboxBlobLock {
++    fn drop(&mut self) {
++        let _ = self.0.unlock();
++    }
++}
++
++const PACK_MAGIC: &[u8; 4] = b"M2V2";
++const PACK_HDR_LEN: usize = 28;
++const PACK_MAX_ENTRY: usize = 16 << 20;
++
++struct PackedStore {
++    file: File,
++    cap: u64,
++    versions: Versions,
++    runtime_tag: u32,
++    index: RwLock<HashMap<String, (u64, u32)>>,
++    scanned: AtomicU64,
++    writer: Mutex<()>,
++}
++
++impl PackedStore {
++    fn open(root: &Path, cap: u64, versions: Versions) -> Option<Self> {
++        let path = root.join("functions1.data");
++        let file = File::options()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .open(&path)
++            .ok()?;
++        let store = Self {
++            file,
++            cap: cap.max(1 << 20),
++            versions,
++            runtime_tag: sandbox_runtime_tag(),
++            index: RwLock::new(HashMap::new()),
++            scanned: AtomicU64::new(0),
++            writer: Mutex::new(()),
++        };
++        let mut needs_reclaim = false;
++        if lock_sh_retry(&store.file).is_ok() {
++            let len = store.file.metadata().map(|m| m.len()).unwrap_or(0);
++            store.scan_tail(0, len);
++            let count = store
++                .index
++                .read()
++                .unwrap_or_else(PoisonError::into_inner)
++                .len();
++            if len > 0 && count == 0 {
++                needs_reclaim = true;
++            }
++            let _ = store.file.unlock();
++        }
++        // After a driver/runtime/version upgrade (or total corruption), reclaim 100% of dead bytes
++        // so the 64 MiB cap never wedges permanently on stale records.
++        if needs_reclaim && lock_ex_retry(&store.file).is_ok() {
++            let len = store.file.metadata().map(|m| m.len()).unwrap_or(0);
++            store.index.write().unwrap_or_else(PoisonError::into_inner).clear();
++            store.scan_tail(0, len);
++            let count = store
++                .index
++                .read()
++                .unwrap_or_else(PoisonError::into_inner)
++                .len();
++            if len > 0 && count == 0 && store.file.set_len(0).is_ok() {
++                store.scanned.store(0, Relaxed);
++            }
++            let _ = store.file.unlock();
++        }
++        Some(store)
++    }
++
++    fn scan_tail(&self, start: u64, end: u64) {
++        let mut off = start;
++        let mut hdr = [0u8; PACK_HDR_LEN];
++        let mut map = self.index.write().unwrap_or_else(PoisonError::into_inner);
++        while off <= end && end - off >= PACK_HDR_LEN as u64 {
++            if read_at(&self.file, &mut hdr, off).is_err() {
++                break;
++            }
++            if &hdr[0..4] != PACK_MAGIC {
++                break;
++            }
++            let rtag = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
++            let sem = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
++            let fmt = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
++            let key_len = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
++            let val_len = u32::from_le_bytes(hdr[18..22].try_into().unwrap()) as usize;
++            if key_len == 0 || key_len > 256 || val_len > PACK_MAX_ENTRY {
++                break;
++            }
++            let rec_len = PACK_HDR_LEN as u64 + key_len as u64 + val_len as u64;
++            if rec_len > end - off {
++                break;
++            }
++            if rtag == self.runtime_tag
++                && sem == self.versions.semantics
++                && fmt == self.versions.format
++            {
++                let mut key_bytes = vec![0u8; key_len];
++                if read_at(&self.file, &mut key_bytes, off + PACK_HDR_LEN as u64).is_ok() {
++                    if let Ok(key) = String::from_utf8(key_bytes) {
++                        map.insert(key, (off, val_len as u32));
++                    }
++                }
++            }
++            off += rec_len;
++        }
++        self.scanned.store(off, Relaxed);
++    }
++
++    fn get(&self, key: &str) -> Option<Vec<u8>> {
++        let (off, val_len) = {
++            let map = self.index.read().unwrap_or_else(PoisonError::into_inner);
++            *map.get(key)?
++        };
++        let mut hdr = [0u8; PACK_HDR_LEN];
++        read_at(&self.file, &mut hdr, off).ok()?;
++        if &hdr[0..4] != PACK_MAGIC {
++            return None;
++        }
++        let rtag = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
++        let sem = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
++        let fmt = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
++        let key_len = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
++        let stored_val_len = u32::from_le_bytes(hdr[18..22].try_into().unwrap());
++        let stored_sum = u64::from_le_bytes([
++            hdr[22], hdr[23], hdr[24], hdr[25], hdr[26], hdr[27], 0, 0,
++        ]);
++        if rtag != self.runtime_tag
++            || sem != self.versions.semantics
++            || fmt != self.versions.format
++            || key_len != key.len()
++            || stored_val_len != val_len
++        {
++            return None;
++        }
++        let mut body = vec![0u8; key_len + val_len as usize];
++        read_at(&self.file, &mut body, off + PACK_HDR_LEN as u64).ok()?;
++        if &body[..key_len] != key.as_bytes() {
++            return None;
++        }
++        let calc = checksum(&body) & 0x0000_ffff_ffff_ffff;
++        if calc != stored_sum {
++            return None;
++        }
++        Some(body.split_off(key_len))
++    }
++
++    fn put(&self, key: &str, bytes: &[u8]) -> bool {
++        if key.is_empty() || key.len() > 256 || bytes.len() > PACK_MAX_ENTRY {
++            return false;
++        }
++        {
++            let map = self.index.read().unwrap_or_else(PoisonError::into_inner);
++            if map.contains_key(key) {
++                return true;
++            }
++        }
++        let _guard = lock(&self.writer);
++        if lock_ex_retry(&self.file).is_err() {
++            return false;
++        }
++        let result = (|| -> bool {
++            let cur_len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
++            let scanned = self.scanned.load(Relaxed);
++            if cur_len > scanned {
++                self.scan_tail(scanned, cur_len);
++            }
++            // Heal any torn/corrupt tail left by an earlier SIGKILL/OOM before appending.
++            let mut write_base = cur_len;
++            let valid_end = self.scanned.load(Relaxed);
++            if valid_end < cur_len {
++                if self.file.set_len(valid_end).is_err() {
++                    return false;
++                }
++                write_base = valid_end;
++            }
++            {
++                let map = self.index.read().unwrap_or_else(PoisonError::into_inner);
++                if map.contains_key(key) {
++                    return true;
++                }
++            }
++            let rec_len = PACK_HDR_LEN as u64 + key.len() as u64 + bytes.len() as u64;
++            if write_base > self.cap || rec_len > self.cap - write_base {
++                return false;
++            }
++            let mut body = Vec::with_capacity(key.len() + bytes.len());
++            body.extend_from_slice(key.as_bytes());
++            body.extend_from_slice(bytes);
++            let sum = checksum(&body) & 0x0000_ffff_ffff_ffff;
++            let sum_bytes = sum.to_le_bytes();
++            let mut hdr = [0u8; PACK_HDR_LEN];
++            hdr[0..4].copy_from_slice(PACK_MAGIC);
++            hdr[4..8].copy_from_slice(&self.runtime_tag.to_le_bytes());
++            hdr[8..12].copy_from_slice(&self.versions.semantics.to_le_bytes());
++            hdr[12..16].copy_from_slice(&self.versions.format.to_le_bytes());
++            hdr[16..18].copy_from_slice(&(key.len() as u16).to_le_bytes());
++            hdr[18..22].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
++            hdr[22..28].copy_from_slice(&sum_bytes[0..6]);
++            if write_at(&self.file, &hdr, write_base).is_err()
++                || write_at(&self.file, &body, write_base + PACK_HDR_LEN as u64).is_err()
++            {
++                let _ = self.file.set_len(write_base);
++                return false;
++            }
++            self.index
++                .write()
++                .unwrap_or_else(PoisonError::into_inner)
++                .insert(key.to_owned(), (write_base, bytes.len() as u32));
++            self.scanned.store(write_base + rec_len, Relaxed);
++            true
++        })();
++        let _ = self.file.unlock();
++        result
++    }
++}
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+@@ -244,6 +521,8 @@ pub(crate) struct Store {
+     state: Option<File>,
+     /// Whether the state file is open for writing: a read-only directory serves hits only.
+     writable: bool,
++    /// Single-file packed store (`functions1.data`) when running under a restricted Metal sandbox.
++    packed: Option<PackedStore>,
+     /// Held around the state file's lock, which threads sharing the file share.
+     writer: Mutex<()>,
+     /// Set while the store's removal thread runs.
+@@ -274,6 +553,27 @@ impl Store {
+         counters: Counters,
+         versions: Versions,
+     ) -> Arc<Store> {
++        if sandbox_pack_mode() {
++            let packed = PackedStore::open(&root, cap / 2, versions);
++            let writable = packed.is_some();
++            return Arc::new(Store {
++                root,
++                half: cap / 2,
++                versions,
++                state: None,
++                writable,
++                packed,
++                writer: Mutex::new(()),
++                removing: AtomicBool::new(false),
++                young: AtomicU64::new(0),
++                counters,
++                removal: Mutex::new(None),
++                #[cfg(test)]
++                listings: AtomicUsize::new(0),
++                #[cfg(test)]
++                state_reads: AtomicUsize::new(0),
++            });
++        }
+         let _ = fs::create_dir_all(&root);
+         let path = root.join(STATE);
+         let opened = File::options()
+@@ -292,6 +592,7 @@ impl Store {
+             versions,
+             state,
+             writable,
++            packed: None,
+             writer: Mutex::new(()),
+             removing: AtomicBool::new(false),
+             young: AtomicU64::new(0),
+@@ -366,12 +667,18 @@ impl Store {
+         file: &str,
+         decode: impl FnOnce(&[u8]) -> Option<T>,
+     ) -> Option<T> {
++        if let Some(packed) = &self.packed {
++            return packed.get(file).and_then(|bytes| decode(&bytes));
++        }
+         self.lookup(file, None, decode, true)
+     }
+ 
+     /// Whether the directory holds `bytes` as `file`, reading it only where its length is
+     /// theirs; a file that differs stays.
+     pub(crate) fn holds(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
++        if let Some(packed) = &self.packed {
++            return packed.get(file).is_some_and(|held| held == bytes);
++        }
+         let len = Some(bytes.len() as u64);
+         self.lookup(file, len, |held| (held == bytes).then_some(()), false)
+             .is_some()
+@@ -380,6 +687,9 @@ impl Store {
+     /// Keeps `bytes` as `file` in young. False where they were not written: more than half the
+     /// cap alone, or a failed write.
+     pub(crate) fn put(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
++        if let Some(packed) = &self.packed {
++            return packed.put(file, bytes);
++        }
+         let len = bytes.len() as u64;
+         if len > self.half {
+             return false;
+@@ -811,12 +1121,27 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+ /// process and this write, then renamed over it.
+ pub(crate) fn write_whole(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+     static WRITES: AtomicU64 = AtomicU64::new(0);
++    let _blob_lock = if sandbox_pack_mode() {
++        let dir = path
++            .parent()
++            .ok_or_else(|| io::Error::other("sandbox blob has no parent dir"))?;
++        Some(
++            SandboxBlobLock::acquire(dir, true)
++                .ok_or_else(|| io::Error::new(ErrorKind::WouldBlock, "sandbox blob lock unavailable"))?,
++        )
++    } else {
++        None
++    };
+     let mut temp = path.as_os_str().to_owned();
+-    temp.push(format!(
+-        ".{}.{}.tmp",
+-        std::process::id(),
+-        WRITES.fetch_add(1, Relaxed)
+-    ));
++    if sandbox_pack_mode() {
++        temp.push(".tmp");
++    } else {
++        temp.push(format!(
++            ".{}.{}.tmp",
++            std::process::id(),
++            WRITES.fetch_add(1, Relaxed)
++        ));
++    }
+     let temp = PathBuf::from(temp);
+     let written = File::create(&temp)
+         .and_then(|mut file| parts.iter().try_for_each(|part| file.write_all(part)));
+@@ -1549,10 +1874,18 @@ impl Caches {
+         drop(pipelines);
+         self.made.notify_all();
+         if let (Some(dir), Some(header)) = (&self.dir, header) {
+-            let name = blob_name(&header);
+-            prune_blobs(dir, &name);
+-            let path = dir.join(name);
+-            let file = read_whole(&path, None).ok().flatten();
++            let (path, file) = if sandbox_pack_mode() {
++                let path = dir.join("functions0.data");
++                let _lock = SandboxBlobLock::acquire(dir, false);
++                let file = read_whole(&path, None).ok().flatten();
++                (path, file)
++            } else {
++                let name = blob_name(&header);
++                prune_blobs(dir, &name);
++                let path = dir.join(name);
++                let file = read_whole(&path, None).ok().flatten();
++                (path, file)
++            };
+             let data = (file.as_deref())
+                 .and_then(unframe)
+                 .filter(|data| data.starts_with(&header));
+@@ -1563,7 +1896,21 @@ impl Caches {
+                 // SAFETY: the cache is the device's, and this thread's alone.
+                 Some(seeded) => unsafe { self.take_seeded(device, seeded, counters) },
+                 None if file.is_some() => {
+-                    let _ = fs::remove_file(&path);
++                    if sandbox_pack_mode() {
++                        if let Some(_excl) = SandboxBlobLock::acquire(dir, true) {
++                            let still_bad = read_whole(&path, None)
++                                .ok()
++                                .flatten()
++                                .is_some_and(|cur| {
++                                    unframe(&cur).is_none_or(|d| !d.starts_with(&header))
++                                });
++                            if still_bad {
++                                let _ = fs::remove_file(&path);
++                            }
++                        }
++                    } else {
++                        let _ = fs::remove_file(&path);
++                    }
+                 }
+                 None => {}
+             }

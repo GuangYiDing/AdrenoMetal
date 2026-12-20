@@ -162,10 +162,28 @@ pub(crate) fn open_with_worker_start(loader: &CStr, cache: &CStr, worker_start: 
         options.worker_start = worker_start.map(|start| {
             std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
         });
-        let runtime_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?).join(crate::archive::runtime_namespace());
+        let sandbox_pack = std::env::var_os("METAL2VULKAN_SANDBOX_METAL_CACHE").is_some_and(|v| v == "1");
+        if sandbox_pack {
+            // Expose the exact bridge runtime ID (covering all local patches) so PackedStore
+            // auto-invalidates and reclaims functions1.data on any driver/bridge upgrade.
+            // SAFETY: called during single-threaded device open before worker threads read it.
+            unsafe {
+                std::env::set_var("METAL2VULKAN_SANDBOX_RUNTIME_ID", env!("NMB_RUNTIME_ID"));
+            }
+        }
+        let base_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?);
+        let runtime_cache = if sandbox_pack {
+            base_cache
+        } else {
+            base_cache.join(crate::archive::runtime_namespace())
+        };
         let registry = crate::archive::Registry::new(runtime_cache.clone());
         let t3 = timing.then(std::time::Instant::now);
-        registry.seed_driver_blobs();
+        if sandbox_pack {
+            registry.seed_sandbox_driver_blob();
+        } else {
+            registry.seed_driver_blobs();
+        }
         let t4 = timing.then(std::time::Instant::now);
         options.pipeline_cache_dir = Some(runtime_cache);
         match Device::new(&physical, options) {

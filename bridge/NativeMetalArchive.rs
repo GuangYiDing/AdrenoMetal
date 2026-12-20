@@ -165,6 +165,59 @@ impl Registry {
         }
         None
     }
+    pub fn seed_sandbox_driver_blob(&self) {
+        let Some(system) = &self.system else { return; };
+        // Serialize functions0.data / functions0.data.tmp across processes via Seatbelt-allowed functions0.list.
+        let lock_path = self.cache_root.join("functions0.list");
+        let Ok(lock_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            return;
+        };
+        loop {
+            match lock_file.lock() {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+        let dst = self.cache_root.join("functions0.data");
+        // Never clobber an existing non-empty app-specific functions0.data; if Turnip upgraded,
+        // Caches::seed() validates the 32-byte Vulkan header and removes a mismatched blob cleanly.
+        let local_len = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        if local_len == 0 {
+            let mut newest: Option<(String, std::time::SystemTime)> = None;
+            for entry in std::fs::read_dir(system.path().join(runtime_namespace())).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue; };
+                let Some(digest) = name.strip_prefix("pipelines-") else { continue; };
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                    continue;
+                }
+                let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                if newest.as_ref().is_none_or(|(_, t)| mtime > *t) {
+                    newest = Some((name.to_owned(), mtime));
+                }
+            }
+            if let Some((name, _)) = newest {
+                if let Some(bytes) = system.read(&PathBuf::from(runtime_namespace()).join(&name), 128 << 20) {
+                    let tmp = self.cache_root.join("functions0.data.tmp");
+                    if std::fs::write(&tmp, &bytes).is_ok() {
+                        if std::fs::rename(&tmp, &dst).is_err() {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+        }
+        let _ = lock_file.unlock();
+    }
     pub fn seed_driver_blobs(&self) {
         let Some(system)=&self.system else { return; };
         let mut remaining=4;
@@ -185,6 +238,9 @@ impl Registry {
         }
     }
     fn seed(&self, name: &str) -> Option<Vec<u8>> {
+        if std::env::var_os("METAL2VULKAN_SANDBOX_METAL_CACHE").is_some_and(|v| v == "1") {
+            return None;
+        }
         let bytes = self.read(name)?;
         let _ = crate::cache_store::import(&self.cache_root, name, &bytes);
         Some(bytes)

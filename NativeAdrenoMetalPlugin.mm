@@ -39,6 +39,9 @@
 #include "PrimeShaders.h"
 #endif
 #include "ExceptionDiag.h"
+#if TARGET_OS_OSX
+#include "PhotosViewFormat.h"
+#endif
 
 #if TARGET_OS_OSX
 #include "IOGPUMetalDeviceShim.h"
@@ -375,6 +378,9 @@ static id deviceForPort(unsigned port) {
         if (tried) return device;
         tried = true;
         exceptiondiag::start(); // the throw site of an uncaught exception, for the kernel's THROW row (ExceptionDiag.h)
+#if TARGET_OS_OSX
+        photosview::start();
+#endif
         // /private/var/ngpu/tu_debug, when present, holds TU_DEBUG for every Metal process (the boot argument tu-debug= comes after it).
         if (FILE *flags = fopen("/private/var/ngpu/tu_debug", "r")) {
             char line[128] = {};

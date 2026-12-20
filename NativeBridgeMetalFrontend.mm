@@ -2798,6 +2798,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  // Scheduling, completion and surface retirement must not acquire that monitor.
  std::mutex _callbackLock;
  std::mutex _surfaceUseLock;
+ std::mutex _writtenSurfaceLock;
  std::atomic<bool> _schedulingDelivered;
 @public
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
@@ -2824,6 +2825,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 // (purgeHold:). Called on the thread that makes the call, before the command reaches the runtime.
 - (void)own:(id)resource;
 - (void)noteSurfaceWrite:(NBTexture *)texture;
+- (void)noteSurfaceWrite:(NBTexture *)texture bumpSeed:(BOOL)bumpSeed;
+- (void)bumpWrittenSurfaceSeeds:(BOOL)bump;
 // The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.
 @property(nonatomic,strong) NSMutableSet *sampled;
 - (void)watchTexture:(NBTexture *)texture;
@@ -3933,8 +3936,10 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   NBTexture *nt=(NBTexture *)texture;
   tHandle=nt.handle;
   [_commandBuffer own:texture];
-  if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
-   [_commandBuffer noteSurfaceWrite:nt];
+  if(texture.usage&(MTLTextureUsageShaderWrite|MTLTextureUsageShaderAtomic))
+   [_commandBuffer noteSurfaceWrite:nt bumpSeed:YES];
+  else if(texture.usage==MTLTextureUsageUnknown)
+   [_commandBuffer noteSurfaceWrite:nt bumpSeed:(stage==0)];
   if(IOSurfaceRef surf=nt.surface) {
    [_commandBuffer.surfaces addObject:texture];
    const uint32_t seed=IOSurfaceGetSeed(surf);
@@ -4626,6 +4631,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
+ [self.commandBuffer noteSurfaceWrite:(NBTexture *)t];
  // A refusal names the texture's pixel format, type and levels: what decides whether the runtime can filter it.
  const std::string what=[NSString stringWithFormat:@"generateMipmapsForTexture: (pixel format %lu, type %lu, %lu levels)",
                          (unsigned long)t.pixelFormat,(unsigned long)t.textureType,(unsigned long)t.mipmapLevelCount].UTF8String;
@@ -4962,6 +4968,7 @@ static void initOnce() {
 
 @implementation NBCommandBuffer {
  std::vector<IOSurfaceRef> _countedSurfaces;
+ std::vector<IOSurfaceRef> _writtenSurfaces;
  m47_sync::OwnMemo _ownMemo;
  CpuProfFront _cpuProf;
 }
@@ -4974,8 +4981,31 @@ static void initOnce() {
    nmb_command_buffer_set_obs5_context(self.handle,(uint32_t)sid,(uint32_t)fid);
  }
 }
+- (void)noteSurfaceWrite:(NBTexture *)texture bumpSeed:(BOOL)bumpSeed {
+ IOSurfaceRef surf=texture.surface;
+ if(!surf)return;
+ self.nativePresentation=YES;
+ if(!bumpSeed)return;
+ std::lock_guard<std::mutex> lock(_writtenSurfaceLock);
+ for(IOSurfaceRef existing : _writtenSurfaces)if(existing==surf)return;
+ CFRetain(surf);
+ _writtenSurfaces.push_back(surf);
+}
 - (void)noteSurfaceWrite:(NBTexture *)texture {
- if(texture.surface)self.nativePresentation=YES;
+ [self noteSurfaceWrite:texture bumpSeed:YES];
+}
+- (void)bumpWrittenSurfaceSeeds:(BOOL)bump {
+ std::vector<IOSurfaceRef> surfaces;
+ {std::lock_guard<std::mutex> lock(_writtenSurfaceLock);surfaces.swap(_writtenSurfaces);}
+ for(IOSurfaceRef surf : surfaces) {
+  if(bump) {
+   // Cross-process GPU write coherence (e.g. VTMetalTransferSession -> WindowServer YCbCr):
+   // bump kernel-global IOSurfaceGetSeed() strictly AFTER GPU completion without blocking on sync.
+   IOSurfaceLock(surf,kIOSurfaceLockAvoidSync,nullptr);
+   IOSurfaceUnlock(surf,kIOSurfaceLockAvoidSync,nullptr);
+  }
+  CFRelease(surf);
+ }
 }
 // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
 static char kUserDictionaryKey;
@@ -5040,6 +5070,7 @@ static char kUserDictionaryKey;
  std::vector<IOSurfaceRef> releaseSurfaces;
  {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);}
  for(IOSurfaceRef s : releaseSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
+ [self bumpWrittenSurfaceSeeds:NO];
 }
 - (void)watchTexture:(NBTexture *)texture {
  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
@@ -5192,7 +5223,7 @@ static char kUserDictionaryKey;
     else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
    }
   }
-  [self own:texture];[self noteSurfaceWrite:texture];
+  [self own:texture];[self noteSurfaceWrite:texture bumpSeed:(a.storeAction!=MTLStoreActionDontCare)];
   const size_t copiesBefore=resolveCopies.size();
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   if(a.resolveTexture) {
@@ -5442,6 +5473,7 @@ static char kUserDictionaryKey;
  frontStage(traceNumber,self.commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
+ [self bumpWrittenSurfaceSeeds:(!self.failedLocally && self.status==MTLCommandBufferStatusCompleted)];
  if(_dumpAppIndex) {
   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
   else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
@@ -5662,6 +5694,8 @@ static char kUserDictionaryKey;
   // cannot sample an in-flight ring=1 IOSurface, without blocking on _handlers.
   if(nmb_command_buffer_wait(_handle,0)!=0)
    NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
+  else
+   [self bumpWrittenSurfaceSeeds:YES];
  }
  {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);

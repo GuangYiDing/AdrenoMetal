@@ -64,6 +64,7 @@ extern "C" {
 const char *nmb_last_error(void) { return gLastErr; }
 const char *nmb_runtime_build(void) { return "mock-m48-wave1"; }
 NmbDevice *nmb_device_open(const char *, const char *) { return new NmbDevice{1}; }
+NmbDevice *nmb_device_open_with_worker_start(const char *, const char *, void (*)(void)) { return new NmbDevice{1}; }
 void nmb_device_release(NmbDevice *d) { delete d; }
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size) {
     if (out && size) strlcpy(out, "MockAdreno740", size);
@@ -632,6 +633,99 @@ int main() {
             surfTex = nil;
             rawBuf = nil;
             CFRelease(surf);
+        }
+
+        // 7. GPU-written IOSurface seed coherence (e.g. VTMetalTransferSession -> WindowServer YCbCr):
+        //    - Render store / Blit dst bump IOSurfaceGetSeed once per distinct IOSurface on completion.
+        //    - Render DontCare, fragment-sampled MTLTextureUsageUnknown, and uncommitted CBs do NOT bump seed.
+        {
+            IOSurfaceRef dstSurf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
+                (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+            });
+            IOSurfaceRef srcSurf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
+                (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+            });
+            auto *dstDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+            dstDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> dstTex0 = [dev newTextureWithDescriptor:dstDesc iosurface:dstSurf plane:0];
+            id<MTLTexture> dstTex1 = [dev newTextureWithDescriptor:dstDesc iosurface:dstSurf plane:0];
+            auto *srcDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+            srcDesc.usage = MTLTextureUsageUnknown;
+            id<MTLTexture> srcTex = [dev newTextureWithDescriptor:srcDesc iosurface:srcSurf plane:0];
+            CHECK(dstTex0 != nil && dstTex1 != nil && srcTex != nil, "seed-coherence IOSurface textures");
+
+            // 7a. Render pass storing to two textures on the SAME IOSurface + sampling srcTex(Unknown):
+            //     dstSurf bumps by exactly 1; srcSurf does NOT bump.
+            const uint32_t dstSeed0 = IOSurfaceGetSeed(dstSurf);
+            const uint32_t srcSeed0 = IOSurfaceGetSeed(srcSurf);
+            {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = dstTex0;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[1].texture = dstTex1;
+                rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc setFragmentTexture:srcTex atIndex:0];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            const uint32_t dstSeed1 = IOSurfaceGetSeed(dstSurf);
+            const uint32_t srcSeed1 = IOSurfaceGetSeed(srcSurf);
+            CHECK(dstSeed1 == dstSeed0 + 1, "render store bumps written IOSurface seed exactly once (deduped)");
+            CHECK(srcSeed1 == srcSeed0, "fragment-sampled MTLTextureUsageUnknown IOSurface must NOT bump seed");
+
+            // 7b. Blit copy into dstSurf bumps dstSurf seed (and not srcSurf).
+            {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(16, 16, 1) toTexture:dstTex0 destinationSlice:0
+                     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            const uint32_t dstSeed2 = IOSurfaceGetSeed(dstSurf);
+            CHECK(dstSeed2 == dstSeed1 + 1, "blit destination IOSurface bumps seed on completion");
+            CHECK(IOSurfaceGetSeed(srcSurf) == srcSeed0, "blit source IOSurface must NOT bump seed");
+
+            // 7c. Render pass with MTLStoreActionDontCare does NOT bump seed.
+            {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = dstTex0;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed2, "MTLStoreActionDontCare does NOT bump IOSurface seed");
+
+            // 7d. Uncommitted command buffer dropped without commit does NOT bump seed and leaks zero refs.
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = dstTex0;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc endEncoding];
+            }
+            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed2, "uncommitted CB drop does NOT bump IOSurface seed");
+
+            dstTex0 = nil; dstTex1 = nil; srcTex = nil;
+            CFRelease(dstSurf);
+            CFRelease(srcSurf);
         }
 
         std::printf("PASS: m48_wave1_host (single=%d honest=%d mac=%d waitSurf=%d)\n",

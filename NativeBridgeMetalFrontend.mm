@@ -4185,12 +4185,21 @@ static inline bool feDedupEnabled() {
   encCheck(enc,nmb_render_set_depth_stencil(enc->_handle,dHandle),"setDepthStencilState");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
+static inline double clampViewportDepth(double z) {
+ // Apple Metal hardware accepts finite znear/zfar outside [0, 1] (common in OpenGL-ported renderers
+ // passing -1..1) and clamps resulting depth to [0, 1], while Vulkan without
+ // VK_EXT_depth_range_unrestricted rejects minDepth/maxDepth outside [0, 1]. Preserve non-finite
+ // values so metal2vulkan-runtime still reports Refusal::ViewportNotFinite.
+ if(!std::isfinite(z))return z;
+ return z<0.0?0.0:(z>1.0?1.0:z);
+}
 - (void)setViewport:(MTLViewport)v {
  MetalTimeScope mtlScope;
- const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+ const double znear=clampViewportDepth(v.znear),zfar=clampViewportDepth(v.zfar);
+ const std::array<double,6> values={v.originX,v.originY,v.width,v.height,znear,zfar};
  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
-                                                 v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
+                                                 v.originX,v.originY,v.width,v.height,znear,zfar]);
  if(drawStatsOn())[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
  if(feDedupEnabled() && _hasViewport1 && memcmp(_lastViewport1,bits,sizeof bits)==0)return;
  memcpy(_lastViewport1,bits,sizeof bits);_hasViewport1=true;
@@ -4206,7 +4215,7 @@ static inline bool feDedupEnabled() {
  std::array<double,16*6> values{};
  for(NSUInteger i=0;i<count;i++) {
   double *dst=values.data()+i*6;
-  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
+  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=clampViewportDepth(v[i].znear);dst[5]=clampViewportDepth(v[i].zfar);
  }
  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
 }

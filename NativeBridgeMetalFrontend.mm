@@ -1952,6 +1952,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 }
 - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
 - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
+- (MTLResourceID)gpuResourceID {MTLResourceID r={nmb_texture_argument_id(_handle)};return r;}
 - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
 - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
 - (MTLTextureSwizzleChannels)swizzle {
@@ -2250,6 +2251,10 @@ static id<MTLArgumentEncoder> nbArgumentEncoder(NmbArgumentLayout *layout);
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index {
  if(!_handle)return nil;
  return nbArgumentEncoder(nmb_argument_layout(_handle,index));
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(MTLAutoreleasedArgument *)reflection {
+ if(reflection)*reflection=nil;
+ return [self newArgumentEncoderWithBufferIndex:index];
 }
 - (NSArray *)stageInputAttributes {
  if(!_handle)return nil;
@@ -2593,6 +2598,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  NSMutableDictionary<NSString *,NBSampler *> *_clamped;
 }
 - (BOOL)keepForCommand:(NmbCommandBuffer *)command {return nmb_command_buffer_keep(command,_handle,2);}
+- (MTLResourceID)gpuResourceID {MTLResourceID r={nmb_sampler_argument_id(_handle)};return r;}
 - (void)dealloc {DetailSpan timing(12,(uintptr_t)_handle);nmb_sampler_release(_handle);}
 - (NSUInteger)pixelFormat {return MTLPixelFormatInvalid;}   // SPI: a sampler built from a plain descriptor names no format
 // This sampler with its LOD clamps replaced (a binding's lodMinClamp:lodMaxClamp:, which GFXBench's Car Chase uses): made once per pair
@@ -7153,6 +7159,19 @@ static void reportUnreadableLibrary(NSString *path) {
                                       d.frontFaceStencil.stencilCompareFunction!=MTLCompareFunctionAlways || d.frontFaceStencil.depthStencilPassOperation?@" stencil":@""];
  return (id<MTLDepthStencilState>)state;
 }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+ if(!arguments.count)return nil;
+ std::vector<NmbArgumentDescriptor> descs;descs.reserve(arguments.count);
+ for(MTLArgumentDescriptor *a in arguments) {
+  if(![a isKindOfClass:[MTLArgumentDescriptor class]] ||
+     a.index>UINT32_MAX || a.arrayLength>UINT32_MAX || a.constantBlockAlignment>UINT32_MAX)return nil;
+  descs.push_back({(uint64_t)a.dataType,(uint32_t)a.index,(uint32_t)a.arrayLength,(uint64_t)a.access,
+                   (uint64_t)a.textureType,(uint32_t)a.constantBlockAlignment,0});
+ }
+ NmbArgumentLayout *layout=nmb_argument_layout_from_descriptors(descs.data(),descs.size());
+ if(!layout){NBLOG(@"native-metal: newArgumentEncoderWithArguments: refused: %@",lastError());return nil;}
+ return nbArgumentEncoder(layout);
+}
 @end
 
 // The device queries the runtime answers (nmb_device_answer_selector), as methods of the device class. One without an argument is read once
@@ -7533,7 +7552,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
+   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"}};
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];

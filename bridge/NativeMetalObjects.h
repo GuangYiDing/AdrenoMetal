@@ -270,11 +270,32 @@ NmbFunction *nmb_function_new_required_constants(NmbLibrary *, const char *name,
 NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
 void nmb_function_release(NmbFunction *);
 
-/* Function argument encoders. Offsets are relative to the selected array
+/* Function and descriptor-based argument encoders. Offsets are relative to the selected array
  * element. UINT64_MAX means absent, out of range or a different type. */
 typedef struct NmbArgumentLayout NmbArgumentLayout;
-enum { NMB_ARG_CONSTANT, NMB_ARG_TEXTURE, NMB_ARG_SAMPLER, NMB_ARG_BUFFER };
+enum {
+    NMB_ARG_CONSTANT = 0,
+    NMB_ARG_TEXTURE = 1,
+    NMB_ARG_SAMPLER = 2,
+    NMB_ARG_BUFFER = 3,
+    NMB_ARG_INDIRECT_COMMAND_BUFFER = 4,
+    NMB_ARG_COMPUTE_PIPELINE = 5,
+    NMB_ARG_RENDER_PIPELINE = 6,
+    NMB_ARG_VISIBLE_FUNCTION_TABLE = 7,
+    NMB_ARG_INTERSECTION_FUNCTION_TABLE = 8,
+    NMB_ARG_ACCELERATION_STRUCTURE = 9,
+};
+struct NmbArgumentDescriptor {
+    uint64_t data_type;
+    uint32_t index;
+    uint32_t array_length;
+    uint64_t access;
+    uint64_t texture_type;
+    uint32_t constant_block_alignment;
+    uint32_t reserved;
+};
 NmbArgumentLayout *nmb_argument_layout(const NmbFunction *, uint64_t index);
+NmbArgumentLayout *nmb_argument_layout_from_descriptors(const struct NmbArgumentDescriptor *descriptors, size_t count);
 NmbArgumentLayout *nmb_argument_child(const NmbArgumentLayout *, uint64_t index);
 void nmb_argument_release(NmbArgumentLayout *);
 uint64_t nmb_argument_length(const NmbArgumentLayout *);

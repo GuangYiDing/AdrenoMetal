@@ -60,14 +60,17 @@ Host regression tests cover descriptor-index exhaustion and retirement, completi
 
 End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
 
-## Function argument encoders
+## Argument encoders
 
-The frontend obtains argument-buffer layouts from metal2vulkan using the selected
-function and its constants. The encoder writes texture and sampler resource IDs,
-buffer addresses and inline constants at the reflected offsets. It handles array
-elements and nested buffer layouts. The destination must be CPU accessible.
-Declare indirect resources through the normal command encoder before dispatch.
-The implementation covers the ImageIO subset, excluding device-created
-descriptor layouts, indirect command buffers, acceleration structures and
-pipeline or function tables. Run `bridge/argument_encoder_host.mm` against
-the pinned `reflection/argument_buffers.ll` fixture for the host checks.
+The frontend obtains argument-buffer layouts from metal2vulkan either via a
+function and its constants (`newArgumentEncoderWithBufferIndex:` / `:reflection:`)
+or from device-level `MTLArgumentDescriptor` arrays (`newArgumentEncoderWithArguments:`),
+and exposes `MTLTexture.gpuResourceID` / `MTLSamplerState.gpuResourceID` along with
+`MTLArgumentEncoder` protocol conformance. The encoder writes texture and sampler
+resource IDs, buffer addresses and inline constants at the reflected offsets, and
+handles array elements and nested buffer layouts. The destination must be CPU
+accessible. Declare indirect resources through the normal command encoder before
+dispatch. Indirect command buffers, acceleration structures, and pipeline/function
+table slots remain zero-initialized stubs. Run `bridge/argument_encoder_host.mm`
+against the pinned `reflection/argument_buffers.ll` fixture and `cargo test --lib
+argument_layout_tests` for the host checks.

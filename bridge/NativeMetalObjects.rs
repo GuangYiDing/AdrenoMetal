@@ -8,7 +8,7 @@ use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
@@ -4197,10 +4197,21 @@ mod worker_start_tests {
     }
 }
 
-// Function-local argument buffers. The translator owns the layout rules and
-// resolves function constants before we expose any byte offsets to Metal.
-use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentType};
+// Function-local and descriptor-based argument buffers. The translator owns the layout
+// rules and resolves function constants before we expose any byte offsets to Metal.
+use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType};
 pub struct NmbArgumentLayout(Arc<ArgumentBufferLayout>);
+
+#[repr(C)]
+pub struct NmbArgumentDescriptor {
+    pub data_type: u64,
+    pub index: u32,
+    pub array_length: u32,
+    pub access: u64,
+    pub texture_type: u64,
+    pub constant_block_alignment: u32,
+    pub reserved: u32,
+}
 
 fn argument_place(layout: &ArgumentBufferLayout, id: u32) -> Option<(u64, &metal2vulkan::bind::ArgumentMember)> {
     // Struct arrays consume an ID range per element, including gaps. Keep the
@@ -4228,6 +4239,35 @@ pub extern "C" fn nmb_argument_layout(function: *const NmbFunction, index: u64) 
         let d = get(function)?.0.function_descriptor();
         let layout = d.function.argument_buffer_layout(narrow(index)?, &d.constants, &metal2vulkan::Budget::standard())
             .map_err(e("argument buffer layout"))?;
+        Ok(boxed(NmbArgumentLayout(Arc::new(layout))))
+    })
+}
+
+/// # Safety
+/// `descriptors` points to `count` readable `NmbArgumentDescriptor` records when `count > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_argument_layout_from_descriptors(
+    descriptors: *const NmbArgumentDescriptor,
+    count: usize,
+) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || {
+        if count == 0 || descriptors.is_null() {
+            return Err("argument encoder descriptors empty".into());
+        }
+        // SAFETY: caller supplies `count` readable descriptors.
+        let slice = unsafe { std::slice::from_raw_parts(descriptors, count) };
+        let mut out = Vec::with_capacity(count);
+        for d in slice {
+            let dt = raw::<DataType>(d.data_type, "argument data type")?;
+            let mut desc = ArgumentDescriptor::new(dt, d.index);
+            desc.array_length = d.array_length;
+            desc.access = raw::<BindingAccess>(d.access, "argument access")?;
+            desc.texture_type = raw::<TextureType>(d.texture_type, "argument texture type")?;
+            desc.constant_block_alignment = d.constant_block_alignment;
+            out.push(desc);
+        }
+        let layout = ArgumentBufferLayout::from_descriptors(&out)
+            .map_err(e("argument buffer descriptors"))?;
         Ok(boxed(NmbArgumentLayout(Arc::new(layout))))
     })
 }
@@ -4263,6 +4303,12 @@ pub extern "C" fn nmb_argument_offset(layout: *const NmbArgumentLayout, index: u
             1 => ArgumentType::Texture,
             2 => ArgumentType::Sampler,
             3 => ArgumentType::Buffer,
+            4 => ArgumentType::IndirectCommandBuffer,
+            5 => ArgumentType::ComputePipelineState,
+            6 => ArgumentType::RenderPipelineState,
+            7 => ArgumentType::VisibleFunctionTable,
+            8 => ArgumentType::IntersectionFunctionTable,
+            9 => ArgumentType::AccelerationStructure,
             _ => return Err("unknown argument type".into()),
         };
         if member.ty != expected || (kind != 0 && member.size != 8) {
@@ -4284,4 +4330,60 @@ pub extern "C" fn nmb_texture_argument_id(texture: *const NmbTexture) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_sampler_argument_id(sampler: *const NmbSampler) -> u64 {
     guard(0, || Ok(get(sampler)?.0.gpu_resource_id().to_bits()))
+}
+
+#[cfg(test)]
+mod argument_layout_tests {
+    use super::*;
+
+    #[test]
+    fn argument_layout_from_descriptors_and_offset_checks() {
+        let descs = [
+            NmbArgumentDescriptor {
+                data_type: DataType::Texture.as_raw() as u64,
+                index: 0,
+                array_length: 2,
+                access: BindingAccess::ReadOnly.as_raw() as u64,
+                texture_type: TextureType::Type2D.as_raw() as u64,
+                constant_block_alignment: 0,
+                reserved: 0,
+            },
+            NmbArgumentDescriptor {
+                data_type: DataType::Float4.as_raw() as u64,
+                index: 3,
+                array_length: 0,
+                access: BindingAccess::ReadOnly.as_raw() as u64,
+                texture_type: TextureType::Type2D.as_raw() as u64,
+                constant_block_alignment: 0,
+                reserved: 0,
+            },
+            NmbArgumentDescriptor {
+                data_type: DataType::Pointer.as_raw() as u64,
+                index: 5,
+                array_length: 0,
+                access: BindingAccess::ReadWrite.as_raw() as u64,
+                texture_type: TextureType::Type2D.as_raw() as u64,
+                constant_block_alignment: 0,
+                reserved: 0,
+            },
+        ];
+        // SAFETY: `descs` is a live array of 3 descriptors.
+        let layout = unsafe { nmb_argument_layout_from_descriptors(descs.as_ptr(), descs.len()) };
+        assert!(!layout.is_null());
+        assert_eq!(nmb_argument_alignment(layout), 16);
+        assert_eq!(nmb_argument_length(layout), 48);
+
+        assert_eq!(nmb_argument_offset(layout, 0, 1), 0);
+        assert_eq!(nmb_argument_offset(layout, 1, 1), 8);
+        assert_eq!(nmb_argument_offset(layout, 0, 0), u64::MAX); // type mismatch rejected
+        assert_eq!(nmb_argument_offset(layout, 2, 1), u64::MAX); // gap rejected
+        assert_eq!(nmb_argument_offset(layout, 3, 0), 16);       // Float4 constant
+        assert_eq!(nmb_argument_offset(layout, 3, 1), u64::MAX); // type mismatch rejected
+        assert_eq!(nmb_argument_offset(layout, 5, 3), 32);       // Buffer pointer
+        assert_eq!(nmb_argument_offset(layout, u64::MAX, 1), u64::MAX);
+        assert!(nmb_argument_child(layout, 5).is_null());
+        nmb_argument_release(layout);
+
+        assert!(unsafe { nmb_argument_layout_from_descriptors(std::ptr::null(), 0) }.is_null());
+    }
 }

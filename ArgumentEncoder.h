@@ -78,6 +78,49 @@
  if(!samplers || range.length>NSUIntegerMax-range.location)return;
  for(NSUInteger n=0;n<range.length;n++)[self setSamplerState:samplers[n] atIndex:range.location+n];
 }
+- (void)zeroSlotAtIndex:(NSUInteger)index kind:(uint32_t)kind {
+ void *out=[self slot:index kind:kind];if(!out)return;
+ const uint64_t zero=0;
+ memcpy(out,&zero,sizeof zero);
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
+ (void)pipeline;[self zeroSlotAtIndex:index kind:NMB_ARG_COMPUTE_PIPELINE];
+}
+- (void)setComputePipelineStates:(const id<MTLComputePipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range {
+ if(!pipelines || range.length>NSUIntegerMax-range.location)return;
+ for(NSUInteger n=0;n<range.length;n++)[self setComputePipelineState:pipelines[n] atIndex:range.location+n];
+}
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
+ (void)pipeline;[self zeroSlotAtIndex:index kind:NMB_ARG_RENDER_PIPELINE];
+}
+- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range {
+ if(!pipelines || range.length>NSUIntegerMax-range.location)return;
+ for(NSUInteger n=0;n<range.length;n++)[self setRenderPipelineState:pipelines[n] atIndex:range.location+n];
+}
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
+ (void)icb;[self zeroSlotAtIndex:index kind:NMB_ARG_INDIRECT_COMMAND_BUFFER];
+}
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained [])icbs withRange:(NSRange)range {
+ if(!icbs || range.length>NSUIntegerMax-range.location)return;
+ for(NSUInteger n=0;n<range.length;n++)[self setIndirectCommandBuffer:icbs[n] atIndex:range.location+n];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atIndex:(NSUInteger)index {
+ (void)table;[self zeroSlotAtIndex:index kind:NMB_ARG_VISIBLE_FUNCTION_TABLE];
+}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
+ if(!tables || range.length>NSUIntegerMax-range.location)return;
+ for(NSUInteger n=0;n<range.length;n++)[self setVisibleFunctionTable:tables[n] atIndex:range.location+n];
+}
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atIndex:(NSUInteger)index {
+ (void)table;[self zeroSlotAtIndex:index kind:NMB_ARG_INTERSECTION_FUNCTION_TABLE];
+}
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
+ if(!tables || range.length>NSUIntegerMax-range.location)return;
+ for(NSUInteger n=0;n<range.length;n++)[self setIntersectionFunctionTable:tables[n] atIndex:range.location+n];
+}
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atIndex:(NSUInteger)index {
+ (void)as;[self zeroSlotAtIndex:index kind:NMB_ARG_ACCELERATION_STRUCTURE];
+}
 - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
  return nbArgumentEncoder(nmb_argument_child(_layout,index));
 }

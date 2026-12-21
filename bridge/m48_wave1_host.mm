@@ -351,6 +351,15 @@ uint64_t nmb_function_type(const NmbFunction *) { return 0; }
 uint64_t nmb_function_patch_type(const NmbFunction *) { return 0; }
 int64_t nmb_function_patch_control_point_count(const NmbFunction *) { return 0; }
 bool nmb_function_set_specialized_name(NmbFunction *, const char *) { return true; }
+NmbArgumentLayout *nmb_argument_layout(const NmbFunction *, uint64_t) { return nullptr; }
+NmbArgumentLayout *nmb_argument_layout_from_descriptors(const struct NmbArgumentDescriptor *, size_t) { return nullptr; }
+NmbArgumentLayout *nmb_argument_child(const NmbArgumentLayout *, uint64_t) { return nullptr; }
+void nmb_argument_release(NmbArgumentLayout *) {}
+uint64_t nmb_argument_length(const NmbArgumentLayout *) { return 0; }
+uint64_t nmb_argument_alignment(const NmbArgumentLayout *) { return 1; }
+uint64_t nmb_argument_offset(const NmbArgumentLayout *, uint64_t, uint32_t) { return UINT64_MAX; }
+uint64_t nmb_texture_argument_id(const NmbTexture *) { return 0; }
+uint64_t nmb_sampler_argument_id(const NmbSampler *) { return 0; }
 NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *) { return nullptr; }
 NmbComputePipeline *nmb_compute_pipeline_new_with_descriptor(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *) { return nullptr; }
 void nmb_compute_pipeline_release(NmbComputePipeline *) {}

@@ -24,7 +24,12 @@ struct NmbBuffer { void *ptr = nullptr; uint64_t len = 0; void (*release)(void *
 struct NmbTexture { NmbTextureDescriptor desc = {}; uint64_t size = 4096; };
 struct NmbQueue { int dummy; };
 struct NmbEncoder { NmbCommandBuffer *cb = nullptr; bool is_blit = false; };
-struct NmbEvent { std::atomic<uint64_t> val{0}; };
+struct NmbEvent {
+    std::atomic<uint64_t> val{0};
+    std::mutex lock;
+    struct PendingListener { uint64_t at; void (*fn)(void *, uint64_t); void *ctx; };
+    std::vector<PendingListener> listeners;
+};
 struct NmbCommandBuffer {
     uint64_t status = MTLCommandBufferStatusNotEnqueued;
     bool native_pres = false;
@@ -236,9 +241,35 @@ bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action) {
 NmbEvent *nmb_event_new(NmbDevice *, bool shared) { (void)shared; return new NmbEvent(); }
 void nmb_event_release(NmbEvent *e) { delete e; }
 uint64_t nmb_shared_event_value(const NmbEvent *e) { return e ? e->val.load() : 0; }
-bool nmb_shared_event_set_value(NmbEvent *e, uint64_t v) { if (e) e->val.store(v); return true; }
-bool nmb_shared_event_wait(NmbEvent *, uint64_t, uint64_t) { return true; }
-bool nmb_shared_event_notify(NmbEvent *, uint64_t, void (*)(void *, uint64_t), void *) { return true; }
+bool nmb_shared_event_set_value(NmbEvent *e, uint64_t v) {
+    if (!e) return true;
+    std::vector<NmbEvent::PendingListener> fire;
+    {
+        std::lock_guard<std::mutex> g(e->lock);
+        uint64_t cur = e->val.load();
+        if (v <= cur) return true;
+        e->val.store(v);
+        auto it = e->listeners.begin();
+        while (it != e->listeners.end()) {
+            if (it->at <= v) { fire.push_back(*it); it = e->listeners.erase(it); }
+            else ++it;
+        }
+    }
+    for (const auto &l : fire) l.fn(l.ctx, v);
+    return true;
+}
+bool nmb_shared_event_wait(NmbEvent *e, uint64_t v, uint64_t) { return e && e->val.load() >= v; }
+bool nmb_shared_event_notify(NmbEvent *e, uint64_t v, void (*fn)(void *, uint64_t), void *ctx) {
+    if (!e || !fn) return false;
+    uint64_t cur = 0;
+    {
+        std::lock_guard<std::mutex> g(e->lock);
+        cur = e->val.load();
+        if (cur < v) { e->listeners.push_back({v, fn, ctx}); return true; }
+    }
+    fn(ctx, cur);
+    return true;
+}
 
 // Remaining unused stubs
 const void *nmb_fixture_air(size_t *) { return nullptr; }
@@ -342,7 +373,11 @@ NmbDepthStencil *nmb_depth_stencil_new(NmbDevice *, const struct NmbDepthStencil
 void nmb_depth_stencil_release(NmbDepthStencil *) {}
 int nmb_command_buffer_uses_buffer(const NmbCommandBuffer *, const NmbBuffer *) { return 0; }
 int nmb_command_buffer_uses_texture(const NmbCommandBuffer *, const NmbTexture *) { return 0; }
-bool nmb_command_buffer_signal_event(NmbCommandBuffer *, NmbEvent *, uint64_t) { return true; }
+static std::atomic<bool> gFailNextSignalEvent{false};
+bool nmb_command_buffer_signal_event(NmbCommandBuffer *, NmbEvent *, uint64_t) {
+    if (gFailNextSignalEvent.exchange(false)) { gLastErr = "signal event refused"; return false; }
+    return true;
+}
 bool nmb_command_buffer_wait_event(NmbCommandBuffer *, NmbEvent *, uint64_t) { return true; }
 NmbFence *nmb_fence_new(NmbDevice *) { return nullptr; }
 void nmb_fence_release(NmbFence *) {}
@@ -726,6 +761,72 @@ int main() {
             dstTex0 = nil; dstTex1 = nil; srcTex = nil;
             CFRelease(dstSurf);
             CFRelease(srcSurf);
+        }
+
+        // --- Test 8: Locally refused CB advances encoded MTLSharedEvent signals and fires listeners ---
+        {
+            id<MTLSharedEvent> shared = [dev newSharedEvent];
+            CHECK(shared != nil && shared.signaledValue == 0, "newSharedEvent starts at 0");
+            dispatch_queue_t lq = dispatch_queue_create("m48.refused.event.listener", DISPATCH_QUEUE_SERIAL);
+            MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:lq];
+            dispatch_semaphore_t notifiedSem = dispatch_semaphore_create(0);
+            __block uint64_t notifiedVal = 0;
+            [shared notifyListener:listener atValue:7 block:^(id<MTLSharedEvent> ev, uint64_t value) {
+                (void)ev;
+                notifiedVal = value;
+                dispatch_semaphore_signal(notifiedSem);
+            }];
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            auto *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            rp.colorAttachments[0].texture = [dev newTextureWithDescriptor:td];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            // Trigger a local encode refusal via invalid depth clip mode (mode > 1).
+            [enc setDepthClipMode:(MTLDepthClipMode)99];
+            [enc endEncoding];
+            [cb encodeSignalEvent:shared value:7];
+
+            __block uint64_t valAtScheduled = UINT64_MAX;
+            __block uint64_t valAtCompleted = 0;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                valAtScheduled = shared.signaledValue;
+            }];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                valAtCompleted = shared.signaledValue;
+            }];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            CHECK(cb.status == MTLCommandBufferStatusError, "locally refused CB reports Error status");
+            CHECK(valAtScheduled == 0, "refused CB shared event not yet signaled inside scheduledHandler");
+            CHECK(valAtCompleted >= 7, "refused CB shared event already signaled before completedHandler");
+            CHECK(shared.signaledValue == 7, "refused CB advances shared event signaledValue to 7");
+            CHECK(dispatch_semaphore_wait(notifiedSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+                  "refused CB shared event fires MTLSharedEventListener notification");
+            CHECK(notifiedVal >= 7, "listener received signaled value >= 7");
+
+            // Uncommitted CB with encodeSignalEvent must NOT advance the shared event on drop.
+            @autoreleasepool {
+                id<MTLCommandBuffer> uncommitted = [q commandBuffer];
+                [uncommitted encodeSignalEvent:shared value:99];
+            }
+            CHECK(shared.signaledValue == 7, "uncommitted CB drop must NOT advance shared event");
+
+            // A refused encodeSignalEvent: call itself (e.g. open encoder or foreign device)
+            // must NOT spuriously advance the shared event when the CB completes with error.
+            {
+                gFailNextSignalEvent.store(true);
+                id<MTLCommandBuffer> badSigCb = [q commandBuffer];
+                [badSigCb encodeSignalEvent:shared value:42];
+                [badSigCb commit];
+                [badSigCb waitUntilCompleted];
+                CHECK(badSigCb.status == MTLCommandBufferStatusError, "refused encodeSignalEvent CB reports Error");
+                CHECK(shared.signaledValue == 7, "refused encodeSignalEvent itself must NOT advance shared event");
+            }
         }
 
         std::printf("PASS: m48_wave1_host (single=%d honest=%d mac=%d waitSurf=%d)\n",

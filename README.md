@@ -59,3 +59,15 @@ Both accept `--source FILE` to reproduce the failure on a previous frontend.
 Host regression tests cover descriptor-index exhaustion and retirement, completion timeouts, concurrent cache imports, cache ownership checks, heap placement, indirect declarations, texture views and heap retention behind an unsignaled event.
 
 End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
+
+## Function argument encoders
+
+The frontend obtains argument-buffer layouts from metal2vulkan using the selected
+function and its constants. The encoder writes texture and sampler resource IDs,
+buffer addresses and inline constants at the reflected offsets. It handles array
+elements and nested buffer layouts. The destination must be CPU accessible.
+Declare indirect resources through the normal command encoder before dispatch.
+The implementation covers the ImageIO subset, excluding device-created
+descriptor layouts, indirect command buffers, acceleration structures and
+pipeline or function tables. Run `bridge/argument_encoder_host.mm` against
+the pinned `reflection/argument_buffers.ll` fixture for the host checks.

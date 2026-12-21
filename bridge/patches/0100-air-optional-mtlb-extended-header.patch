@@ -1,0 +1,162 @@
+Allow pre-2.3 MTLB metallib containers (e.g. macOS 10.12-10.15 / format 2.0-2.2,
+used by apps such as Telegram macOS) that omit the extended-header tag list so
+`public_metadata` starts immediately at `entries_end`:
+
+- Bound the extended-header tag list scan in `metal2vulkan-air`'s `mtlb::parse()`
+  to the earliest section offset at or after `entries_end` (`public_metadata`,
+  `private_metadata`, `bitcode`, or EOF).
+- When `entries_end == ext_end`, return an empty extended-header tag list instead
+  of reading into `public_metadata` and failing with `Container(BadTag)`.
+- Preserve strict `BadTag` rejection for any non-empty malformed or unterminated
+  extended header before the next section, and add unit test coverage.
+
+diff --git a/crates/metal2vulkan-air/src/container/mtlb.rs b/crates/metal2vulkan-air/src/container/mtlb.rs
+index b3326f3c6..212c73c5e 100644
+--- a/crates/metal2vulkan-air/src/container/mtlb.rs
++++ b/crates/metal2vulkan-air/src/container/mtlb.rs
+@@ -9,8 +9,10 @@
+ //!   `file_size` and `(offset, size)` pairs for the function list, public metadata, private
+ //!   metadata, and bitcode sections.
+ //! - Function list: `u32 count`, then `count` entries of `u32 entry_size` (counting itself) and a
+-//!   tag list; the list size in the header is the sum of the entry sizes. The extended-header tag
+-//!   list follows the last entry.
++//!   tag list; the list size in the header is the sum of the entry sizes. In format 2.3+, the
++//!   extended-header tag list follows the last entry before the next section; pre-2.3 formats
++//!   (e.g. macOS 10.12–10.15 / format 2.0–2.2) omit it so the public-metadata section starts
++//!   immediately at `entries_end`.
+ //! - Per function, `OFFT` holds its public-metadata, private-metadata, and bitcode offsets relative
+ //!   to their section bases. Each metadata record is `u32 size` and a tag list of exactly that
+ //!   size. The bitcode is `MDSZ` bytes of wrapped bitcode, and `HASH` is its SHA-256, except in a
+@@ -349,7 +351,26 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Metallib<'_>, Error> {
+     if at != entries_end {
+         return Err(container_error(ContainerError::BadOffset, 32));
+     }
+-    let (extended, _) = tags::read_list(file, at, file.len())?;
++    // Pre-2.3 metallib containers (e.g. macOS 10.12–10.15 / MTLB 2.0–2.2) omit the
++    // extended-header tag list so the next section begins directly at `entries_end`. Bound the
++    // extended-header scan to the earliest section starting at or after `entries_end`: an empty
++    // gap (`at == ext_end`) yields no extended tags without reading into metadata, while a
++    // non-empty malformed or unterminated extended header still fails with `BadTag`.
++    let mut ext_end = file.len();
++    for section_off in [
++        header.public_metadata.offset,
++        header.private_metadata.offset,
++        header.bitcode.offset,
++    ] {
++        if section_off >= at as u64 {
++            ext_end = ext_end.min(offset(section_off)?);
++        }
++    }
++    let extended = if at == ext_end {
++        Vec::new()
++    } else {
++        tags::read_list(file, at, ext_end)?.0
++    };
+     let mut linkage = linkage(file, &extended)?;
+     if header.file_type == FILE_TYPE_DYNAMIC {
+         let section = header.bitcode;
+diff --git a/crates/metal2vulkan-air/src/container/tests.rs b/crates/metal2vulkan-air/src/container/tests.rs
+index 483fa0dc2..5b199038c 100644
+--- a/crates/metal2vulkan-air/src/container/tests.rs
++++ b/crates/metal2vulkan-air/src/container/tests.rs
+@@ -89,6 +89,9 @@ struct Builder {
+     /// Extended-header tags holding the `(offset, size)` of a region written after the trailer,
+     /// with the region's bytes (`HDYN`, `ILST`).
+     regions: Vec<([u8; 4], Vec<u8>)>,
++    /// Omit the extended-header tag list altogether (pre-2.3 MTLB layout where `public_metadata`
++    /// begins immediately at `entries_end`).
++    no_extended: bool,
+ }
+ 
+ impl Builder {
+@@ -103,6 +106,7 @@ impl Builder {
+             shared_bitcode: false,
+             shared_private: false,
+             regions: vec![],
++            no_extended: false,
+         }
+     }
+ 
+@@ -167,29 +171,34 @@ impl Builder {
+         }
+         let entries_len: usize = entries.iter().map(Vec::len).sum();
+         // Each region tag is 6 + 16 bytes; its offset is known once the layout is.
+-        let ext_len = self
+-            .extended
+-            .iter()
+-            .map(|(_, b)| 6 + b.len())
+-            .sum::<usize>()
+-            + self.regions.len() * 22
+-            + 4;
++        let ext_len = if self.no_extended {
++            0
++        } else {
++            self.extended
++                .iter()
++                .map(|(_, b)| 6 + b.len())
++                .sum::<usize>()
++                + self.regions.len() * 22
++                + 4
++        };
+         let list_off = 0x58usize;
+         let pub_off = list_off + 4 + entries_len + ext_len;
+         let priv_off = pub_off + public.len();
+         let bc_off = priv_off + private.len();
+         let mut region_at = bc_off + bitcode.len() + self.trailer.len();
+         let mut ext = Vec::new();
+-        for (fourcc, bytes) in &self.extended {
+-            tag(&mut ext, fourcc, bytes);
+-        }
+-        for (fourcc, bytes) in &self.regions {
+-            let mut at = (region_at as u64).to_le_bytes().to_vec();
+-            at.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+-            tag(&mut ext, fourcc, &at);
+-            region_at += bytes.len();
++        if !self.no_extended {
++            for (fourcc, bytes) in &self.extended {
++                tag(&mut ext, fourcc, bytes);
++            }
++            for (fourcc, bytes) in &self.regions {
++                let mut at = (region_at as u64).to_le_bytes().to_vec();
++                at.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
++                tag(&mut ext, fourcc, &at);
++                region_at += bytes.len();
++            }
++            ext.extend_from_slice(b"ENDT");
+         }
+-        ext.extend_from_slice(b"ENDT");
+         assert_eq!(ext.len(), ext_len);
+         let file_size = region_at;
+ 
+@@ -1128,3 +1137,31 @@ fn both_metadata_size_conventions_parse_and_nothing_else() {
+         );
+     }
+ }
++
++#[test]
++fn pre_2_3_metallib_without_extended_header_parses() {
++    let mut b = sample();
++    b.version = (2, 2);
++    b.inclusive_md_size = true;
++    b.no_extended = true;
++    let bytes = b.build();
++    let list_off = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
++    let list_size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
++    let pub_off = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
++    assert_eq!(list_off + 4 + list_size, pub_off);
++
++    let lib = metallib(&bytes);
++    let expected_bytes = sample().build();
++    let expected = metallib(&expected_bytes);
++    assert_eq!(lib.header.version, (2, 2));
++    assert!(lib.extended.is_empty());
++    assert_eq!(lib.functions, expected.functions);
++
++    // A non-empty corrupted/unterminated extended header before `public_metadata` must still fail
++    // with `BadTag` rather than reading into `public_metadata`.
++    let mut bad = sample().build();
++    let bad_pub_off = u64::from_le_bytes(bad[40..48].try_into().unwrap()) as usize;
++    bad[bad_pub_off - 4..bad_pub_off].copy_from_slice(b"JUNK");
++    let err = parse(&bad).unwrap_err();
++    assert_eq!(container_kind(&err), ContainerError::BadTag, "{err:?}");
++}

@@ -4966,9 +4966,14 @@ static void initOnce() {
 }
 } // namespace m47_pool
 
+struct SignaledSharedEvent {
+ NBSharedEvent *event;
+ uint64_t value;
+};
 @implementation NBCommandBuffer {
  std::vector<IOSurfaceRef> _countedSurfaces;
  std::vector<IOSurfaceRef> _writtenSurfaces;
+ std::vector<SignaledSharedEvent> _signaledSharedEvents;
  m47_sync::OwnMemo _ownMemo;
  CpuProfFront _cpuProf;
 }
@@ -5439,9 +5444,15 @@ static char kUserDictionaryKey;
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+ NBSharedEvent *shared=(signal && [(id)event isKindOfClass:[NBSharedEvent class]])?(NBSharedEvent *)event:nil;
  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
-        if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
-         [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
+        const bool ok=signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value);
+        if(!ok)
+         [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
+        else if(shared && handle) {
+         std::lock_guard<std::mutex> lock(self->_callbackLock);
+         self->_signaledSharedEvents.push_back({shared, value});
+        });
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
@@ -5514,6 +5525,7 @@ static char kUserDictionaryKey;
  NSArray *scheduledHandlers=nil;
  bool leaveScheduling=false;
  NSArray *completedHandlers;
+ std::vector<SignaledSharedEvent> signaledSharedEvents;
  {
   std::lock_guard<std::mutex> lock(_callbackLock);
   // Metal guarantees scheduled handlers run (ordered before completed handlers) even when a command buffer
@@ -5525,11 +5537,21 @@ static char kUserDictionaryKey;
   }
   _completionDelivered=YES;
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  signaledSharedEvents.swap(_signaledSharedEvents);
  }
  if(leaveScheduling){
   for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
   dispatch_group_leave(self->_schedulingHandlers);
  }
+ // A locally refused command buffer never reaches the runtime's submit/Vulkan timeline semaphore,
+ // so advance any valid MTLSharedEvent signal encoded on it monotonically on the host (after
+ // scheduled handlers, before completed handlers) so waiters on notifyListener:atValue:block: or
+ // waitUntilSignaledValue: (e.g. ANGLE EGL_ClientWaitSyncKHR) do not deadlock indefinitely.
+ if(self.failedLocally) {
+  for(const SignaledSharedEvent &s : signaledSharedEvents)
+   [s.event setSignaledValue:s.value];
+ }
+ signaledSharedEvents.clear();
  if(!watched.empty()) {
   // A command buffer refused before its commit never hashed its sources.
   for(const WatchedSource &source:watched)

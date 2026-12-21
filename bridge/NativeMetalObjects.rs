@@ -4196,3 +4196,92 @@ mod worker_start_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+// Function-local argument buffers. The translator owns the layout rules and
+// resolves function constants before we expose any byte offsets to Metal.
+use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentType};
+pub struct NmbArgumentLayout(Arc<ArgumentBufferLayout>);
+
+fn argument_place(layout: &ArgumentBufferLayout, id: u32) -> Option<(u64, &metal2vulkan::bind::ArgumentMember)> {
+    // Struct arrays consume an ID range per element, including gaps. Keep the
+    // innermost span inside its containing element even for invalid metadata.
+    for m in layout.members.iter().rev() {
+        let Some(relative) = id.checked_sub(m.id) else { continue };
+        let span = m.ids_per_element.max(1);
+        let element = relative / span;
+        if element >= m.count { continue; }
+        let at = m.offset.checked_add(m.stride.checked_mul(u64::from(element))?)?;
+        if m.size == 0 || at.checked_add(m.size)? > layout.encoded_length { return None; }
+        if m.ty != ArgumentType::Struct { return Some((at, m)); }
+        let inner = m.layout.as_ref()?;
+        if inner.encoded_length > m.size { return None; }
+        if let Some((offset, child)) = argument_place(inner, relative % span) {
+            return Some((at.checked_add(offset)?, child));
+        }
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_layout(function: *const NmbFunction, index: u64) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || {
+        let d = get(function)?.0.function_descriptor();
+        let layout = d.function.argument_buffer_layout(narrow(index)?, &d.constants, &metal2vulkan::Budget::standard())
+            .map_err(e("argument buffer layout"))?;
+        Ok(boxed(NmbArgumentLayout(Arc::new(layout))))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_child(parent: *const NmbArgumentLayout, index: u64) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || {
+        let (_, member) = argument_place(&get(parent)?.0, narrow(index)?).ok_or("no argument")?;
+        if member.ty != ArgumentType::Buffer { return Err("expected buffer argument".into()); }
+        Ok(boxed(NmbArgumentLayout(member.layout.clone().ok_or("no nested layout")?)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_release(layout: *mut NmbArgumentLayout) { release(layout); }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_length(layout: *const NmbArgumentLayout) -> u64 {
+    guard(0, || Ok(get(layout)?.0.encoded_length))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_alignment(layout: *const NmbArgumentLayout) -> u64 {
+    guard(0, || Ok(get(layout)?.0.alignment))
+}
+
+// Byte zero is a valid slot. Never use it to represent an absent argument.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_offset(layout: *const NmbArgumentLayout, index: u64, kind: u32) -> u64 {
+    guard(u64::MAX, || {
+        let (at, member) = argument_place(&get(layout)?.0, narrow(index)?).ok_or("absent argument")?;
+        let expected = match kind {
+            0 => ArgumentType::Constant,
+            1 => ArgumentType::Texture,
+            2 => ArgumentType::Sampler,
+            3 => ArgumentType::Buffer,
+            _ => return Err("unknown argument type".into()),
+        };
+        if member.ty != expected || (kind != 0 && member.size != 8) {
+            return Err("argument type or width mismatch".into());
+        }
+        Ok(at)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_argument_id(texture: *const NmbTexture) -> u64 {
+    guard(0, || {
+        let resource = &get(texture)?.0;
+        // An exported resource ID must keep its placement, just like gpuAddress.
+        resource.pin();
+        Ok(resource.live()?.gpu_resource_id().to_bits())
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_sampler_argument_id(sampler: *const NmbSampler) -> u64 {
+    guard(0, || Ok(get(sampler)?.0.gpu_resource_id().to_bits()))
+}

@@ -2245,7 +2245,12 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) 
   library.bytes=file+offset;library.length=size;return;
  }
 }
+static id<MTLArgumentEncoder> nbArgumentEncoder(NmbArgumentLayout *layout);
 @implementation NBFunction
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index {
+ if(!_handle)return nil;
+ return nbArgumentEncoder(nmb_argument_layout(_handle,index));
+}
 - (NSArray *)stageInputAttributes {
  if(!_handle)return nil;
  int32_t count=nmb_function_attribute_count(_handle);if(count<=0)return nil;
@@ -2606,6 +2611,8 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  }
 }
 @end
+#include "ArgumentEncoder.h"
+
 @interface NBDepthStencil : NBObject
 @property(nonatomic) NmbDepthStencil *handle;
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its depth test and write

@@ -269,6 +269,19 @@ NmbFunction *nmb_function_new_required_constants(NmbLibrary *, const char *name,
 /* nmb_function_new_specialized, with every declared constant the caller left out set to zero (false for a bool). */
 NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
 void nmb_function_release(NmbFunction *);
+
+/* Function argument encoders. Offsets are relative to the selected array
+ * element. UINT64_MAX means absent, out of range or a different type. */
+typedef struct NmbArgumentLayout NmbArgumentLayout;
+enum { NMB_ARG_CONSTANT, NMB_ARG_TEXTURE, NMB_ARG_SAMPLER, NMB_ARG_BUFFER };
+NmbArgumentLayout *nmb_argument_layout(const NmbFunction *, uint64_t index);
+NmbArgumentLayout *nmb_argument_child(const NmbArgumentLayout *, uint64_t index);
+void nmb_argument_release(NmbArgumentLayout *);
+uint64_t nmb_argument_length(const NmbArgumentLayout *);
+uint64_t nmb_argument_alignment(const NmbArgumentLayout *);
+uint64_t nmb_argument_offset(const NmbArgumentLayout *, uint64_t index, uint32_t kind);
+uint64_t nmb_texture_argument_id(const NmbTexture *);
+uint64_t nmb_sampler_argument_id(const NmbSampler *);
 bool nmb_function_set_specialized_name(NmbFunction *, const char *);
 /* Metal's MTLFunctionType (1 vertex, 2 fragment, 3 kernel, ...). */
 uint64_t nmb_function_type(const NmbFunction *);

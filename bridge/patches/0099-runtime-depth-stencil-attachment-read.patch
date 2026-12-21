@@ -1,0 +1,245 @@
+Enable depth/stencil attachment feedback reads (`VK_EXT_attachment_feedback_loop_layout`
+and `VK_EXT_attachment_feedback_loop_dynamic_state`) for depth/stencil render targets
+that shaders read (e.g. ANGLE Metal `blitStencilFS` sampling a stencil view of the
+pass's active depth/stencil attachment):
+
+- Allow `DEPTH_STENCIL_ATTACHMENT` targets with `DEPTH`/`STENCIL` aspects in
+  `Plan::reads_attachments` and grant `ATTACHMENT_FEEDBACK_LOOP_EXT` in `form()`.
+- Update `feedback_moves` to transition `pass.depth` and `pass.stencil` attachment
+  layouts to `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` alongside `pass.colors`.
+- Include `DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_EXT` in static `feedback_pipeline_flags`
+  and pass moved `COLOR | DEPTH | STENCIL` aspect masks to
+  `vkCmdSetAttachmentFeedbackLoopEnableEXT` via `desired_feedback_aspects`.
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b443091b4..2c7af91b0 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2153,5 +2153,10 @@ mod opt_b1_feedback_loop_tests {
+         held = None;
+         assert_eq!(raw(feedback_loop_step(&mut held, color)), Some(color.as_raw()));
+         assert_eq!(raw(feedback_loop_step(&mut held, color)), None);
++        // Transition from COLOR to DEPTH|STENCIL (and back) emits the new aspect mask.
++        let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
++        assert_eq!(raw(feedback_loop_step(&mut held, ds)), Some(ds.as_raw()));
++        assert_eq!(raw(feedback_loop_step(&mut held, ds)), None);
++        assert_eq!(raw(feedback_loop_step(&mut held, color | ds)), Some((color | ds).as_raw()));
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b916b2f75..ae71f1931 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2012,7 +2012,9 @@ mod opt_b1_device_tests {
+         assert!(!want_dynamic_feedback_loop(true, false, true, true, false));
+         assert_eq!(
+             feedback_pipeline_flags(true, false).as_raw(),
+-            vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT.as_raw()
++            (vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT
++                | vk::PipelineCreateFlags::DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_EXT)
++                .as_raw()
+         );
+ 
+         // Missing static feedback_loop, missing ext, missing feature, or consumer duplicate.
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 73bc8c001..23adc982f 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1691,7 +1691,10 @@ pub(crate) fn feedback_pipeline_flags(
+     feedback_loop_dynamic: bool,
+ ) -> vk::PipelineCreateFlags {
+     match (feedback_loop, feedback_loop_dynamic) {
+-        (true, false) => vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT,
++        (true, false) => {
++            vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT
++                | vk::PipelineCreateFlags::DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_EXT
++        }
+         _ => vk::PipelineCreateFlags::empty(),
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b9dc55a1f..6c196a4d6 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2801,7 +2801,14 @@ impl RenderCommandEncoder {
+                 images.push(layout_barrier(image, range, home, looped));
+             }
+         }
+-        for t in self.pass.colors.iter_mut().flatten() {
++        for t in self
++            .pass
++            .colors
++            .iter_mut()
++            .flatten()
++            .chain(self.pass.depth.iter_mut())
++            .chain(self.pass.stencil.iter_mut())
++        {
+             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
+                 t.layout = looped;
+             }
+@@ -3696,16 +3703,18 @@ impl RenderCommandEncoder {
+             && (commands
+                 || (self.pipeline.as_ref())
+                     .is_some_and(|state| state.inner.compiled.draws.reads_unbound));
+-        let desired_feedback = if obs_reads_loop
+-            || !self.moved.is_empty()
+-            || commands
+-            || reads_unbound
+-            || unslotted
+-        {
+-            vk::ImageAspectFlags::COLOR
+-        } else {
+-            vk::ImageAspectFlags::empty()
+-        };
++        let moved_aspects = self
++            .moved
++            .iter()
++            .fold(vk::ImageAspectFlags::empty(), |acc, m| {
++                acc | m.whole.aspect_mask
++            });
++        let desired_feedback = desired_feedback_aspects(
++            moved_aspects,
++            commands || reads_unbound || unslotted || (obs_reads_loop && moved_aspects.is_empty()),
++            self.pass.depth.is_some(),
++            self.pass.stencil.is_some(),
++        );
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         if unslotted {
+@@ -3843,7 +3852,8 @@ impl RenderCommandEncoder {
+             set_calls += self.record_state(topology, restart, hidden);
+             if let (Some(set_fb), Some(aspects)) = (self.core.feedback_loop_dynamic, emit_feedback) {
+                 // SAFETY: `command` is recording with a pipeline declaring
+-                // `VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT`; `aspects` is empty or COLOR.
++                // `VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT`; `aspects` is empty or a
++                // subset of COLOR | DEPTH | STENCIL.
+                 set_fb(command, aspects);
+                 set_calls += 1;
+             }
+@@ -5434,6 +5444,31 @@ fn region(area: &Area, aspects: vk::ImageAspectFlags) -> vk::ImageCopy {
+     }
+ }
+ 
++/// Computes the `VkImageAspectFlags` passed to `vkCmdSetAttachmentFeedbackLoopEnableEXT` from the
++/// aspects of attachments already moved to `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` plus conservative
++/// attachment aspects when bindless/indirect/unslotted reads may reach pass attachments.
++fn desired_feedback_aspects(
++    moved_aspects: vk::ImageAspectFlags,
++    fallback: bool,
++    has_depth: bool,
++    has_stencil: bool,
++) -> vk::ImageAspectFlags {
++    let mut aspects = moved_aspects
++        & (vk::ImageAspectFlags::COLOR
++            | vk::ImageAspectFlags::DEPTH
++            | vk::ImageAspectFlags::STENCIL);
++    if fallback {
++        aspects |= vk::ImageAspectFlags::COLOR;
++        if has_depth {
++            aspects |= vk::ImageAspectFlags::DEPTH;
++        }
++        if has_stencil {
++            aspects |= vk::ImageAspectFlags::STENCIL;
++        }
++    }
++    aspects
++}
++
+ /// `whole` but `rendered`, one level and its layers: at most four ranges.
+ fn around(
+     whole: vk::ImageSubresourceRange,
+@@ -6411,4 +6446,45 @@ mod m47_opt_tests {
+         assert_eq!(m.entries[1].end, 4096);
+         assert_eq!(m.entries[1].access, crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE);
+     }
++
++    #[test]
++    fn desired_feedback_aspects_tracks_color_and_depth_stencil() {
++        let empty = vk::ImageAspectFlags::empty();
++        let color = vk::ImageAspectFlags::COLOR;
++        let depth = vk::ImageAspectFlags::DEPTH;
++        let stencil = vk::ImageAspectFlags::STENCIL;
++        let ds = depth | stencil;
++        assert_eq!(
++            desired_feedback_aspects(empty, false, true, true).as_raw(),
++            empty.as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(color, false, true, true).as_raw(),
++            color.as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(ds, false, true, true).as_raw(),
++            ds.as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(stencil, false, false, true).as_raw(),
++            stencil.as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(color | ds, false, true, true).as_raw(),
++            (color | ds).as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(empty, true, false, false).as_raw(),
++            color.as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(empty, true, true, true).as_raw(),
++            (color | ds).as_raw()
++        );
++        assert_eq!(
++            desired_feedback_aspects(empty, true, false, true).as_raw(),
++            (color | stencil).as_raw()
++        );
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d1a717766..271c1dd4c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2146,17 +2146,23 @@ impl Plan {
+     }
+ 
+     /// Whether a draw may read an attachment of its own pass through a texture of the plan, where
+-    /// its image takes the feedback usage or a shadow: a colour render target, read by shaders or
+-    /// not, with a storage view or not, on a device that reads attachments, as Metal reads any
+-    /// render target. Vulkan's feedback layout asks the attachment and sampled usages beside the
+-    /// feedback usage (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-07006`) and bars none, the
+-    /// storage usage included; in it the image is only rendered and sampled. A target not read
+-    /// takes the sampled usage for the reads alone (`plan`).
++    /// its image takes the feedback usage or a shadow: a colour render target (read by shaders or
++    /// not, with a storage view or not) or a depth/stencil render target shaders read, on a device
++    /// that reads attachments, as Metal reads any render target. Vulkan's feedback layout asks the
++    /// attachment and sampled usages beside the feedback usage
++    /// (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-07006`) and bars none, the storage usage
++    /// included; in it the image is only rendered and sampled. A colour target not read takes the
++    /// sampled usage for the reads alone (`plan`).
+     fn reads_attachments(&self, core: &Core) -> bool {
+-        core.attachment_reads
+-            && self.sampled.is_some()
+-            && self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+-            && self.aspects == vk::ImageAspectFlags::COLOR
++        let color = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++            && self.aspects == vk::ImageAspectFlags::COLOR;
++        let depth_stencil = self
++            .usage
++            .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
++            && self
++                .aspects
++                .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
++        core.attachment_reads && self.sampled.is_some() && (color || depth_stencil)
+     }
+ 
+     /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
+@@ -3448,7 +3454,9 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+             supported |= flag;
+         }
+     }
+-    if supported.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
++    if supported.intersects(
++        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
++    ) {
+         supported |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+     }
+     let mut image_usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;

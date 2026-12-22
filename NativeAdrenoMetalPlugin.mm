@@ -40,6 +40,7 @@
 #endif
 #include "ExceptionDiag.h"
 #if TARGET_OS_OSX
+#include "AnglePreferMetal.h"
 #include "PhotosViewFormat.h"
 #endif
 
@@ -614,6 +615,7 @@ static id deviceForPort(unsigned port) {
             device = clientDevice(port);
             if (device) {
                 iogpu::install(device, port);
+                if (!bootArgSet("angle-prefer-metal=0")) anglemetal::start(port);
                 if (phase1 && getenv("SHENG_PHASE1_OUT")) {
                     atexit([] { native_bridge_metal_phase1_flush(); });
                     pthread_attr_t attr;

@@ -5144,7 +5144,29 @@ static char kUserDictionaryKey;
 // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
 - (CFTimeInterval)kernelStartTime {return 0;}
 - (CFTimeInterval)kernelEndTime {return 0;}
-- (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
+- (BOOL)commitAndWaitUntilSubmitted {
+ BOOL capture=NO;
+#if TARGET_OS_OSX
+ // SkyLight names capture destinations SL.<pid>:CaptureSurface. Inspect them before
+ // commit, since finish can retire the written surfaces as soon as the GPU signals.
+ if(isRenderServer() && self.nativePresentation && waitSchedSurfaceEnabled()) {
+  std::lock_guard<std::mutex> lock(_writtenSurfaceLock);
+  for(IOSurfaceRef surface : _writtenSurfaces) {
+   id name=CFBridgingRelease(IOSurfaceCopyValue(surface,kIOSurfaceName));
+   if([name isKindOfClass:[NSString class]] && [name hasPrefix:@"SL."] && [name hasSuffix:@":CaptureSurface"]) {
+    capture=YES;
+    break;
+   }
+  }
+ }
+#endif
+ [(id<MTLCommandBuffer>)self commit];
+ [self waitUntilScheduled];
+ // Capture clients can read immediately after Flush. Wait for the GPU only:
+ // completion handlers can need the WindowServer thread.
+ if(capture && !self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0)return NO;
+ return !self.failedLocally;
+}
 - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
 - (CFTimeInterval)GPUEndTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,true):0;}
 // An encoder whose runtime half `make` makes, on the encoding thread when that is on. A refused encoder is still an object: its calls

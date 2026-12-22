@@ -62,6 +62,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
 #include "SharedShaderCache.h"
 #include "SandboxShaderPack.h"
 #include "QueuePriority.h"
+#include "MetalFamilyPolicy.h"
 #include "RenderWorkerScheduling.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "NativeGpuTrace.h"
@@ -7207,9 +7208,8 @@ static bool mpsApple7Enabled() {
  return on;
 }
 static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
- if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
-  // Wait-free 64-slot return-address cache (ARM64 instructions are 4-byte aligned, low 2 bits store:
-  // 1=other, 2=withhold Apple3+ for RenderBox/WeatherUI, 3=grant Apple4..7 for MPSCore).
+ if(metalfamily::apple3OrLater(family)) {
+  // Wait-free 64-slot return-address cache. ARM64 instructions are 4-byte aligned, so the low 2 bits hold the image tag.
   // Eliminates ~60% WindowServer CPU burn inside dyld4::dladdr() on every MTLPixelFormatGetInfoForDevice call!
   // Also withhold Apple3 (1003) from WeatherUI.framework: MetalDeviceInfo's supportXR10/supportXR10ForDevice: checks
   // supportsFamily:MTLGPUFamilyApple3 instead of supportsExtendedXR10Formats, causing CLKUIMetalQuadView (MoonView)
@@ -7223,13 +7223,7 @@ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
   uintptr_t tag=cur&3u;
   if(tag==0u || (cur&~(uintptr_t)3)!=ra) {
    Dl_info caller={};
-   tag=1u;
-   if(dladdr((const void *)ra,&caller) && caller.dli_fname) {
-    if(strstr(caller.dli_fname,"/RenderBox.framework/") || strstr(caller.dli_fname,"/WeatherUI.framework/"))
-     tag=2u;
-    else if(strstr(caller.dli_fname,"/MPSCore.framework/"))
-     tag=3u;
-   }
+   tag=metalfamily::imageTag(dladdr((const void *)ra,&caller) ? caller.dli_fname : nullptr);
    sCallerCache[slot].store(ra|tag,std::memory_order_relaxed);
   }
   if(tag==2u)return NO;

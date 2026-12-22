@@ -44,6 +44,7 @@ static std::vector<uint64_t> gDepthStoreActions;
 static std::vector<uint64_t> gStencilStoreActions;
 static std::atomic<uint32_t> gBlitEncoders{0};
 static std::atomic<uint32_t> gBlitCopies{0};
+static std::atomic<int> gWaitResult{0};
 static std::atomic<uint32_t> gWaitCalls{0};
 static std::atomic<uint32_t> gWaitScheduledCalls{0};
 static std::atomic<uint32_t> gPassResolveTexNonNull{0};
@@ -114,7 +115,7 @@ uint64_t nmb_purge_age_ms(void) { return 5000; }
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { gWaitScheduledCalls.fetch_add(1); return true; }
-int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return 0; }
+int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return gWaitResult.load(); }
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *cb) {
     if (cb) const_cast<NmbCommandBuffer *>(cb)->native_pres = true;
     return true;
@@ -382,9 +383,9 @@ NmbDepthStencil *nmb_depth_stencil_new(NmbDevice *, const struct NmbDepthStencil
 void nmb_depth_stencil_release(NmbDepthStencil *) {}
 int nmb_command_buffer_uses_buffer(const NmbCommandBuffer *, const NmbBuffer *) { return 0; }
 int nmb_command_buffer_uses_texture(const NmbCommandBuffer *, const NmbTexture *) { return 0; }
-static std::atomic<bool> gFailNextSignalEvent{false};
-bool nmb_command_buffer_signal_event(NmbCommandBuffer *, NmbEvent *, uint64_t) {
-    if (gFailNextSignalEvent.exchange(false)) { gLastErr = "signal event refused"; return false; }
+static std::atomic<uint64_t> gRejectedSignalValue{0};
+bool nmb_command_buffer_signal_event(NmbCommandBuffer *, NmbEvent *, uint64_t value) {
+    if (value && gRejectedSignalValue.load() == value) { gLastErr = "signal event refused"; return false; }
     return true;
 }
 bool nmb_command_buffer_wait_event(NmbCommandBuffer *, NmbEvent *, uint64_t) { return true; }
@@ -452,6 +453,10 @@ static id<MTLTexture> makeTex(id<MTLDevice> dev, NSUInteger samples) {
     if (samples > 1) d.textureType = MTLTextureType2DMultisample;
     return [dev newTextureWithDescriptor:d];
 }
+
+@protocol CaptureSubmission
+- (BOOL)commitAndWaitUntilSubmitted;
+@end
 
 int main() {
     @autoreleasepool {
@@ -613,6 +618,33 @@ int main() {
             const bool isWS = strcmp(getprogname(), "WindowServer") == 0;
             CHECK(gWaitCalls.load() == ((waitSurf && !isWS) ? 1u : 0u), "waitUntilScheduled surface GPU wait matches toggle + non-WS guard");
             [cb waitUntilCompleted];
+
+            // Only captured writes require completion in WindowServer. Use the same
+            // surface for both roles so a stale name cannot choose the wait policy.
+            const struct { NSString *name; bool capture; bool fail; } cases[] = {
+                {@"CA Framebuffer", false, false},
+                {@"SL.987:CaptureSurface", true, false},
+                {@"SL.987:CaptureSurfacePreview", false, false},
+                {@"Other:CaptureSurface", false, false},
+                {@"SL.42:CaptureSurface", true, true},
+            };
+            for (const auto &test : cases) {
+                IOSurfaceSetValue(surf, kIOSurfaceName, (__bridge CFStringRef)test.name);
+                id<MTLCommandBuffer> snapshot = [q commandBuffer];
+                id<MTLRenderCommandEncoder> pass = [snapshot renderCommandEncoderWithDescriptor:rp];
+                [pass endEncoding];
+                gWaitCalls.store(0);
+                gWaitScheduledCalls.store(0);
+                const bool failWait = isWS && waitSurf && test.fail;
+                gWaitResult.store(failWait ? -1 : 0);
+                BOOL success = [(id<CaptureSubmission>)snapshot commitAndWaitUntilSubmitted];
+                gWaitResult.store(0);
+                CHECK(success == !failWait, "capture propagates a GPU wait failure");
+                CHECK(gWaitScheduledCalls.load() == 1, "submission must wait for scheduling once");
+                const bool needsWait = waitSurf && (!isWS || test.capture);
+                CHECK(gWaitCalls.load() == (needsWait ? 1u : 0u), "capture completion and display scheduling");
+                [snapshot waitUntilCompleted];
+            }
             CFRelease(surf);
         }
 
@@ -828,11 +860,13 @@ int main() {
             // A refused encodeSignalEvent: call itself (e.g. open encoder or foreign device)
             // must NOT spuriously advance the shared event when the CB completes with error.
             {
-                gFailNextSignalEvent.store(true);
+                // The uncommitted signal above may still be on the encoding thread.
+                gRejectedSignalValue.store(42);
                 id<MTLCommandBuffer> badSigCb = [q commandBuffer];
                 [badSigCb encodeSignalEvent:shared value:42];
                 [badSigCb commit];
                 [badSigCb waitUntilCompleted];
+                gRejectedSignalValue.store(0);
                 CHECK(badSigCb.status == MTLCommandBufferStatusError, "refused encodeSignalEvent CB reports Error");
                 CHECK(shared.signaledValue == 7, "refused encodeSignalEvent itself must NOT advance shared event");
             }

@@ -379,9 +379,6 @@ static id deviceForPort(unsigned port) {
         if (tried) return device;
         tried = true;
         exceptiondiag::start(); // the throw site of an uncaught exception, for the kernel's THROW row (ExceptionDiag.h)
-#if TARGET_OS_OSX
-        photosview::start();
-#endif
         // /private/var/ngpu/tu_debug, when present, holds TU_DEBUG for every Metal process (the boot argument tu-debug= comes after it).
         if (FILE *flags = fopen("/private/var/ngpu/tu_debug", "r")) {
             char line[128] = {};
@@ -615,6 +612,7 @@ static id deviceForPort(unsigned port) {
             device = clientDevice(port);
             if (device) {
                 iogpu::install(device, port);
+                photosview::start(device);
                 if (!bootArgSet("angle-prefer-metal=0")) anglemetal::start(port);
                 if (phase1 && getenv("SHENG_PHASE1_OUT")) {
                     atexit([] { native_bridge_metal_phase1_flush(); });

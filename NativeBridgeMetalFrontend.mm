@@ -67,6 +67,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
 #include "NativeBridgeMetalFrontend.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
+#include "MslSignatureParser.h"
 
 extern "C" void sys_dcache_flush(void *start, size_t length);
 
@@ -1184,7 +1185,16 @@ static NSString *compileArgument(NSString *text) {
  NSString *escaped=[[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
  return [NSString stringWithFormat:@"\"%@\"",escaped];
 }
-static NSString *compileArguments(MTLCompileOptions *options) {
+static bool m31NeedsCoreImageRuntimeHeaderDefines(const char *source,const char *args) {
+ if(!source || !*source)return false;
+ if(args && strstr(args,"__BUILDING_RUNTIME_COMPILE_HEADER__")!=nullptr)return false;
+ // CoreImage prepends CIKernelMetalLib.h + CIKernelMetalLibPrivate.h + runtime stdlib
+ // into program_source and guards lines 251 & 420-421 with __BUILDING_RUNTIME_COMPILE_HEADER__.
+ return strstr(source,"#define CIKERNELMETALLIB_H")!=nullptr &&
+        strstr(source,"#define CIKERNELMETALLIBPRIVATE_H")!=nullptr &&
+        strstr(source,"#ifndef __BUILDING_RUNTIME_COMPILE_HEADER__")!=nullptr;
+}
+static NSString *compileArguments(MTLCompileOptions *options,NSString *source=nil) {
  NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
  const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
  const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
@@ -1211,9 +1221,52 @@ static NSString *compileArguments(MTLCompileOptions *options) {
  }
  if(options.preserveInvariance)[arguments addObject:@"-fpreserve-invariance"];
  if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
+ if(options) {
+  const SEL visSel=sel_registerName("compileSymbolVisibility");
+  if([options respondsToSelector:visSel] && ((NSInteger (*)(id,SEL))objc_msgSend)(options,visSel)==1)
+   [arguments addObject:@"-fvisibility=hidden"];
+  const SEL undefSel=sel_registerName("allowReferencingUndefinedSymbols");
+  if([options respondsToSelector:undefSel] && ((BOOL (*)(id,SEL))objc_msgSend)(options,undefSel)) {
+   [arguments addObject:@"-Wl,-undefined,suppress"];
+   // The Metal driver warns that a -Wl input is unused during compilation; without this the warning
+   // becomes MTLLibraryErrorCompileWarning for source libraries.
+   [arguments addObject:@"-Wno-unused-command-line-argument"];
+  }
+  const SEL maxTgSel=sel_registerName("maxTotalThreadsPerThreadgroup");
+  if([options respondsToSelector:maxTgSel]) {
+   const NSUInteger maxTg=((NSUInteger (*)(id,SEL))objc_msgSend)(options,maxTgSel);
+   if(maxTg>0)[arguments addObject:[NSString stringWithFormat:@"-fmax-total-threads-per-threadgroup=%lu",(unsigned long)maxTg]];
+  }
+ }
  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
-  [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
+  if(!name.length)return;
+  if(!value || [value isKindOfClass:[NSNull class]])
+   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@",name])];
+  else
+   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
  }];
+ // M31-1: Forward CoreImage/Metal private additionalCompilerArguments (e.g.
+ // "-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__").
+ const SEL extraSel=sel_registerName("additionalCompilerArguments");
+ if(options && [options respondsToSelector:extraSel]) {
+  id extra=((id (*)(id,SEL))objc_msgSend)(options,extraSel);
+  if([extra isKindOfClass:[NSString class]]) {
+   const std::string clean=m31SanitizeAdditionalCompilerArgs([(NSString *)extra UTF8String]);
+   if(!clean.empty())[arguments addObject:[NSString stringWithUTF8String:clean.c_str()]];
+  } else if([extra isKindOfClass:[NSArray class]]) {
+   for(id item in (NSArray *)extra) {
+    if([item isKindOfClass:[NSString class]]) {
+     const std::string clean=m31SanitizeAdditionalCompilerArgs([(NSString *)item UTF8String]);
+     if(!clean.empty())[arguments addObject:[NSString stringWithUTF8String:clean.c_str()]];
+    }
+   }
+  }
+ }
+ if(source.length) {
+  NSString *soFar=[arguments componentsJoinedByString:@" "];
+  if(m31NeedsCoreImageRuntimeHeaderDefines(source.UTF8String,soFar.UTF8String))
+   [arguments addObject:@"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__"];
+ }
  static NSString *cachedModCache=nil;
  static dispatch_once_t modCacheOnce;
  dispatch_once(&modCacheOnce,^{
@@ -1977,7 +2030,13 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 - (NSUInteger)mipmapLevelCount {return _descriptor.levels;}
 - (NSUInteger)sampleCount {return _descriptor.samples;}
 - (NSUInteger)arrayLength {return _descriptor.array_length;}
-- (MTLTextureUsage)usage {return (MTLTextureUsage)_descriptor.usage;}
+- (MTLTextureUsage)usage {
+ const MTLTextureUsage u=(MTLTextureUsage)_descriptor.usage;
+ // MTLTextureUsageUnknown (0) means any use is permitted. CoreImage's CIRenderDestination requires the
+ // ShaderWrite bit, which CoreAnimation/CAMetalLayer drawables report as 0 (framebufferOnly=NO).
+ if(u==MTLTextureUsageUnknown)return MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
+ return u;
+}
 - (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)_descriptor.options;}
 - (MTLStorageMode)storageMode {return (MTLStorageMode)((_descriptor.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
 - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_descriptor.options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
@@ -2201,6 +2260,10 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
 @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
 @property(nonatomic) const uint8_t *bytes;
 @property(nonatomic) size_t length;
+@property(nonatomic,copy) NSString *sourceText;  // M32-1: MSL source retained by newLibraryWithSource: for Tier-3 signature reflection
+@property(nonatomic) BOOL sourceCiHalfColor;     // M33-1: _CI_HALF_COLOR_ active in compile options
+@property(nonatomic,strong) id appleReflectionLibrary;
+@property(nonatomic) BOOL appleReflectionLibraryResolved;
 - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
                                     error:(NSError **)error;
 @end
@@ -2212,6 +2275,14 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
 @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
 @property(nonatomic,strong) NBLibrary *library;      // where it came from (stitching reads its bitcode), and the values it was
 @property(nonatomic,strong) NSData *bitCodeHashData;
+@property(nonatomic,strong) id appleReflectionObject;
+@property(nonatomic) BOOL appleReflectionObjectResolved;
+@property(nonatomic,strong) id appleReflectionFunction;
+@property(nonatomic) BOOL appleReflectionFunctionResolved;
+@property(nonatomic,strong) MTLType *cachedReturnType;
+@property(nonatomic) BOOL returnTypeResolved;
+@property(nonatomic,strong) NSArray *cachedArguments;
+@property(nonatomic) BOOL argumentsResolved;
 @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
 @end
 @interface NBFunctionConstant : NSObject
@@ -6150,10 +6221,12 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
 @end
 @interface NBStructType : MTLStructType
 @property(nonatomic,strong) NSArray *memberList;
+@property(nonatomic,copy) NSString *typeNameValue;
 @end
 @implementation NBStructType
 - (MTLDataType)dataType {return MTLDataTypeStruct;}
-- (NSArray<MTLStructMember *> *)members {return _memberList;}
+- (NSString *)typeName {return _typeNameValue;}
+- (NSArray<MTLStructMember *> *)members {return _memberList?:@[];}
 - (MTLStructMember *)memberByName:(NSString *)name {
  for(NBStructMember *member in _memberList)if([member.name isEqualToString:name])return member;
  return nil;
@@ -6182,6 +6255,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
 @interface NBArgument : MTLArgument
 @property(nonatomic,strong) NSDictionary *json;
 @property(nonatomic,strong) NBStructType *madeStruct;   // made once: callers walk its members by identity
+@property(nonatomic,strong) MTLType *explicitDataTypeDescription;
 @end
 @implementation NBArgument
 - (NSString *)name {return _json[@"name"];}
@@ -6257,6 +6331,336 @@ static id computeReflection(const NmbComputePipelineDescriptor *p) {
  NBComputePipelineReflection *reflection=[NBComputePipelineReflection new];reflection.argumentList=reflectionArguments(json[@"bindings"]);
  return reflection;
 }
+
+// ---- M32-1: NBFunction reflection (returnType, arguments, MTLType/MTLArgument SPI) ----
+// Pure-C++17 MSL/CoreImage signature parser (Tier-3 fallback when Apple's in-process MTLB
+// reflection is unavailable, e.g., [[stitchable]] kernels whose _MTLFunctionInternal defers
+// to [device compiler] which is nil on _MTLDevice).
+@interface NBDataType : MTLType
+@property(nonatomic) MTLDataType dataTypeValue;
+@property(nonatomic,copy) NSString *typeNameValue;
+@end
+@implementation NBDataType
+- (MTLDataType)dataType {return _dataTypeValue;}
+- (NSString *)typeName {return _typeNameValue;}
+@end
+@implementation NBTextureReferenceType (NBTypeNameSPI)
+- (NSString *)typeName {return self.json[@"typeName"];}
+@end
+@implementation NBPointerType (NBTypeNameSPI)
+- (NSString *)typeName {return self.json[@"typeName"];}
+@end
+@implementation NBArrayType (NBTypeNameSPI)
+- (NSString *)typeName {return self.json[@"typeName"];}
+@end
+@implementation NBStructMember (NBTypeNameSPI)
+- (NSString *)typeName {return self.json[@"typeName"];}
+@end
+@implementation NBArgument (NBArgumentReflectionSPI)
+- (MTLType *)dataTypeDescription {
+ if(self.explicitDataTypeDescription)return self.explicitDataTypeDescription;
+ if(MTLStructType *st=self.bufferStructType)return st;
+ if(MTLPointerType *pt=self.bufferPointerType)return pt;
+ NBDataType *dt=[NBDataType new];
+ dt.dataTypeValue=(self.type==MTLArgumentTypeBuffer)?self.bufferDataType:
+                  (self.type==MTLArgumentTypeTexture)?MTLDataTypeTexture:
+                  (self.type==MTLArgumentTypeSampler)?MTLDataTypeSampler:MTLDataTypeNone;
+ dt.typeNameValue=self.json[@"typeName"];
+ return dt;
+}
+- (NSString *)typeName {
+ if(self.explicitDataTypeDescription && [self.explicitDataTypeDescription respondsToSelector:sel_registerName("typeName")])
+  return ((NSString *(*)(id,SEL))objc_msgSend)(self.explicitDataTypeDescription,sel_registerName("typeName"));
+ return self.json[@"typeName"];
+}
+- (NSArray<MTLStructMember *> *)members {
+ MTLType *desc=self.dataTypeDescription;
+ if([desc isKindOfClass:[MTLStructType class]])return [(MTLStructType *)desc members];
+ return self.bufferStructType.members;
+}
+@end
+
+static id appleReflectionLibraryFor(NBLibrary *library) {
+ if(!library || !gDeviceObject)return nil;
+ static thread_local bool inLibReflection=false;
+ if(inLibReflection)return nil;
+ @synchronized(library) {
+  if(library.appleReflectionLibraryResolved)return library.appleReflectionLibrary;
+  library.appleReflectionLibraryResolved=YES;
+  const uint8_t *bytes=library.bytes;
+  const size_t length=library.length;
+  if(!bytes || length<88 || memcmp(bytes,"MTLB",4))return nil;
+  inLibReflection=true;
+  @try {
+   Class base=objc_getClass("_MTLDevice");
+   SEL newLibSel=@selector(newLibraryWithData:error:);
+   Method m=base?class_getInstanceMethod(base,newLibSel):nullptr;
+   if(m) {
+    dispatch_data_t ddata=dispatch_data_create(bytes,length,nullptr,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *err=nil;
+    typedef void *(*NBNewLibraryDataIMP)(id,SEL,dispatch_data_t,NSError **);
+    void *rawLib=((NBNewLibraryDataIMP)method_getImplementation(m))(gDeviceObject,newLibSel,ddata,&err);
+    library.appleReflectionLibrary=rawLib?(__bridge_transfer id)rawLib:nil;
+   }
+  } @catch(NSException *e) {
+   (void)e;
+   library.appleReflectionLibrary=nil;
+  }
+  inLibReflection=false;
+  return library.appleReflectionLibrary;
+ }
+}
+// Tier 1: _MTLLibrary -reflectionForFunctionWithName: (+0 autoreleased MTLFunctionReflectionInternal;
+// works in-process for MTLFunctionTypeVisible == 5 without [device compiler]).
+static id appleFunctionReflectionFor(NBFunction *function) {
+ @synchronized(function) {
+  if(function.appleReflectionObjectResolved)return function.appleReflectionObject;
+  function.appleReflectionObjectResolved=YES;
+  NBLibrary *library=function.library;
+  NSString *lookupName=function.sourceName?:function.name;
+  if(!library || !lookupName.length)return nil;
+  id appleLib=appleReflectionLibraryFor(library);
+  if(!appleLib)return nil;
+  const SEL reflSel=sel_registerName("reflectionForFunctionWithName:");
+  if(![appleLib respondsToSelector:reflSel])return nil;
+  __block id refl=nil;
+  onLargeStack(^{
+   @try {
+    refl=((id (*)(id,SEL,NSString *))objc_msgSend)(appleLib,reflSel,lookupName);
+   } @catch(NSException *e) {
+    (void)e;
+    refl=nil;
+   }
+  });
+  function.appleReflectionObject=refl;
+  return refl;
+ }
+}
+// Tier 2: _MTLLibrary newFunctionWithName: / newExternFunctionWithName: (+1 retained _MTLFunctionInternal).
+static id appleReflectionFunctionFor(NBFunction *function) {
+ @synchronized(function) {
+  if(function.appleReflectionFunctionResolved)return function.appleReflectionFunction;
+  function.appleReflectionFunctionResolved=YES;
+  NBLibrary *library=function.library;
+  NSString *lookupName=function.sourceName?:function.name;
+  if(!library || !lookupName.length)return nil;
+  id appleLib=appleReflectionLibraryFor(library);
+  if(!appleLib)return nil;
+  id appleFn=nil;
+  @try {
+   if([appleLib respondsToSelector:@selector(newFunctionWithName:)]) {
+    typedef void *(*NBNewFunctionIMP)(id,SEL,NSString *);
+    void *rawFn=((NBNewFunctionIMP)objc_msgSend)(appleLib,@selector(newFunctionWithName:),lookupName);
+    appleFn=rawFn?(__bridge_transfer id)rawFn:nil;
+   }
+   if(!appleFn && [appleLib respondsToSelector:sel_registerName("newExternFunctionWithName:")]) {
+    typedef void *(*NBNewExternIMP)(id,SEL,NSString *);
+    void *rawFn=((NBNewExternIMP)objc_msgSend)(appleLib,sel_registerName("newExternFunctionWithName:"),lookupName);
+    appleFn=rawFn?(__bridge_transfer id)rawFn:nil;
+   }
+  } @catch(NSException *e) {
+   (void)e;
+   appleFn=nil;
+  }
+  function.appleReflectionFunction=appleFn;
+  return appleFn;
+ }
+}
+static MTLType *nbMakeReturnTypeFromParsed(const M32ParsedSignature &sig) {
+ if(!sig.found)return nil;
+ if(sig.returnDataType==kM32DataTypeStruct && !sig.returnTypeName.empty()) {
+  NBStructType *st=[NBStructType new];
+  st.memberList=@[];
+  st.typeNameValue=[NSString stringWithUTF8String:sig.returnTypeName.c_str()];
+  return st;
+ }
+ NBDataType *dt=[NBDataType new];
+ dt.dataTypeValue=(MTLDataType)sig.returnDataType;
+ if(!sig.returnTypeName.empty())dt.typeNameValue=[NSString stringWithUTF8String:sig.returnTypeName.c_str()];
+ return dt;
+}
+static NSArray *nbMakeArgumentsFromParsed(const M32ParsedSignature &sig) {
+ if(!sig.found)return nil;
+ NSMutableArray *arr=[NSMutableArray arrayWithCapacity:sig.params.size()];
+ for(const M32ParsedParam &p:sig.params) {
+  NBArgument *arg=[NBArgument new];
+  NSString *pName=[NSString stringWithUTF8String:p.name.c_str()]?:@"";
+  NSMutableDictionary *j=[NSMutableDictionary dictionaryWithDictionary:@{
+   @"name":pName,
+   @"type":@(p.argType),
+   @"access":@(MTLArgumentAccessReadOnly),
+   @"index":@(p.index),
+   @"used":@YES,
+   @"argument":@YES,
+  }];
+  if(!p.structTypeName.empty()) {
+   NSString *tn=[NSString stringWithUTF8String:p.structTypeName.c_str()];
+   if(tn)j[@"typeName"]=tn;
+   NBStructType *st=[NBStructType new];
+   st.memberList=@[];
+   st.typeNameValue=tn;
+   arg.explicitDataTypeDescription=st;
+  } else {
+   NBDataType *dt=[NBDataType new];
+   dt.dataTypeValue=(MTLDataType)p.dataType;
+   arg.explicitDataTypeDescription=dt;
+  }
+  arg.json=j;
+  [arr addObject:arg];
+ }
+ return arr;
+}
+@implementation NBLibrary (NBFunctionReflection)
+- (id)reflectionForFunctionWithName:(NSString *)name {
+ if(!name.length)return nil;
+ id appleLib=appleReflectionLibraryFor(self);
+ const SEL reflSel=sel_registerName("reflectionForFunctionWithName:");
+ if(!appleLib || ![appleLib respondsToSelector:reflSel])return nil;
+ __block id refl=nil;
+ onLargeStack(^{
+  @try {
+   refl=((id (*)(id,SEL,NSString *))objc_msgSend)(appleLib,reflSel,name);
+  } @catch(NSException *e) {
+   (void)e;
+   refl=nil;
+  }
+ });
+ return refl;
+}
+@end
+@implementation NBFunction (NBFunctionReflection)
+- (MTLType *)returnType {
+ @synchronized(self) {
+  if(self.returnTypeResolved)return self.cachedReturnType;
+  self.returnTypeResolved=YES;
+  // Tier 1: Apple _MTLLibrary reflectionForFunctionWithName: (works for Visible/Stitchable == 5)
+  if(id refl=appleFunctionReflectionFor(self)) {
+   if([refl respondsToSelector:sel_registerName("returnType")]) {
+    __block MTLType *rt=nil;
+    onLargeStack(^{
+     @try {rt=((MTLType *(*)(id,SEL))objc_msgSend)(refl,sel_registerName("returnType"));}
+     @catch(NSException *e) {(void)e;}
+    });
+    if(rt){self.cachedReturnType=rt;return rt;}
+   }
+  }
+  // Tier 2: Apple _MTLFunctionInternal (public metadata in MTLB)
+  if(id afn=appleReflectionFunctionFor(self)) {
+   if([afn respondsToSelector:sel_registerName("returnType")]) {
+    __block MTLType *rt=nil;
+    onLargeStack(^{
+     @try {
+      rt=((MTLType *(*)(id,SEL))objc_msgSend)(afn,sel_registerName("returnType"));
+      if(!rt && self.functionType==MTLFunctionTypeVisible &&
+         [afn respondsToSelector:sel_registerName("initializePublicMetadata")]) {
+       ((void (*)(id,SEL))objc_msgSend)(afn,sel_registerName("initializePublicMetadata"));
+       rt=((MTLType *(*)(id,SEL))objc_msgSend)(afn,sel_registerName("returnType"));
+      }
+     } @catch(NSException *e) {(void)e;}
+    });
+    if(rt){self.cachedReturnType=rt;return rt;}
+   }
+  }
+  // Tier 3: Pure-C++17 MSL/CIKL source signature parser (newLibraryWithSource: CoreImage kernels)
+  if(self.library.sourceText.length) {
+   NSString *lookupName=self.sourceName?:self.name;
+   if(lookupName.length) {
+    const M32ParsedSignature sig=m33ParseMslFunctionSignature(
+        self.library.sourceText.UTF8String,lookupName.UTF8String,
+        (uint32_t)self.functionType,(bool)self.library.sourceCiHalfColor);
+    if(MTLType *parsed=nbMakeReturnTypeFromParsed(sig)) {
+     self.cachedReturnType=parsed;
+     return parsed;
+    }
+   }
+  }
+  // Tier 4: Fail-closed fallback for unresolved Visible/Extern functions (prevents CoreImage
+  // 0x19e01b780 from accepting MTLDataTypeNone(0) with empty arguments and crashing 0x19e01d12c).
+  NBDataType *fallback=[NBDataType new];
+  if(self.functionType==MTLFunctionTypeVisible || self.functionType==(MTLFunctionType)4) {
+   static std::atomic<int> gM33UnresolvedLog{0};
+   if(gM33UnresolvedLog.fetch_add(1)<8) {
+    NBLOG(@"native-metal: unresolved reflection fn=%@ ftype=%lu hasSrc=%d srcLen=%lu appleLib=%d",
+          self.sourceName?:self.name,(unsigned long)self.functionType,
+          self.library.sourceText.length>0?1:0,(unsigned long)self.library.sourceText.length,
+          self.library.appleReflectionLibrary?1:0);
+   }
+   fallback.dataTypeValue=MTLDataTypeStruct;
+  } else {
+   fallback.dataTypeValue=MTLDataTypeNone;
+  }
+  self.cachedReturnType=fallback;
+  return self.cachedReturnType;
+ }
+}
+- (NSArray *)arguments {
+ @synchronized(self) {
+  if(self.argumentsResolved)return self.cachedArguments;
+  self.argumentsResolved=YES;
+  // Tier 1: Apple _MTLLibrary reflectionForFunctionWithName: (works for Visible/Stitchable == 5)
+  if(id refl=appleFunctionReflectionFor(self)) {
+   if([refl respondsToSelector:@selector(arguments)]) {
+    __block NSArray *args=nil;
+    onLargeStack(^{
+     @try {args=((NSArray *(*)(id,SEL))objc_msgSend)(refl,@selector(arguments));}
+     @catch(NSException *e) {(void)e;}
+    });
+    if(args && args.count>0){self.cachedArguments=args;return args;}
+   }
+  }
+  // Tier 2: Apple _MTLFunctionInternal (public metadata in MTLB)
+  if(id afn=appleReflectionFunctionFor(self)) {
+   if([afn respondsToSelector:@selector(arguments)]) {
+    __block NSArray *args=nil;
+    onLargeStack(^{
+     @try {
+      args=((NSArray *(*)(id,SEL))objc_msgSend)(afn,@selector(arguments));
+      if((!args || args.count==0) && self.functionType==MTLFunctionTypeVisible &&
+         [afn respondsToSelector:sel_registerName("initializePublicMetadata")]) {
+       ((void (*)(id,SEL))objc_msgSend)(afn,sel_registerName("initializePublicMetadata"));
+       args=((NSArray *(*)(id,SEL))objc_msgSend)(afn,@selector(arguments));
+      }
+     } @catch(NSException *e) {(void)e;}
+    });
+    if(args && args.count>0){self.cachedArguments=args;return args;}
+   }
+  }
+  // Tier 3: Pure-C++17 MSL/CIKL source signature parser (newLibraryWithSource: CoreImage kernels)
+  if(self.library.sourceText.length) {
+   NSString *lookupName=self.sourceName?:self.name;
+   if(lookupName.length) {
+    const M32ParsedSignature sig=m33ParseMslFunctionSignature(
+        self.library.sourceText.UTF8String,lookupName.UTF8String,
+        (uint32_t)self.functionType,(bool)self.library.sourceCiHalfColor);
+    if(NSArray *parsed=nbMakeArgumentsFromParsed(sig)) {
+     self.cachedArguments=parsed;
+     return parsed;
+    }
+   }
+  }
+  // Tier 4: Runtime pipeline reflection fallback (standard Vertex/Fragment/Compute functions)
+  if(self.handle) {
+   NSDictionary *json=nil;
+   NSArray *bindings=nil;
+   if(self.functionType==MTLFunctionTypeVertex || self.functionType==MTLFunctionTypeFragment) {
+    NmbRenderPipelineDescriptor rp={};
+    if(self.functionType==MTLFunctionTypeVertex)rp.vertex=self.handle;
+    else rp.fragment=self.handle;
+    json=reflectionJSON(nmb_render_pipeline_reflection(&rp),"function");
+    bindings=json[self.functionType==MTLFunctionTypeVertex?@"vertex":@"fragment"];
+   } else if(self.functionType==MTLFunctionTypeKernel) {
+    NmbComputePipelineDescriptor cp={};
+    cp.function=self.handle;
+    json=reflectionJSON(nmb_compute_pipeline_reflection(&cp),"function");
+    bindings=json[@"bindings"];
+   }
+   if(bindings){self.cachedArguments=reflectionArguments(bindings);return self.cachedArguments;}
+  }
+  self.cachedArguments=@[];
+  return self.cachedArguments;
+ }
+}
+@end
 
 // ---- heaps ----
 // Metal heaps over the runtime's: an automatic heap places each resource, a placement heap takes an offset. Resources made from one keep it
@@ -6854,7 +7258,8 @@ static void reportUnreadableLibrary(NSString *path) {
   return nil;
  }
  NSString *warnings=nil,*failure=nil;
- NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);
+ NSString *compArgs=compileArguments(options,source);
+ NSData *metallib=compileMetalSource(source,compArgs,&warnings,&failure);
  if(!metallib) {
   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
@@ -6862,12 +7267,19 @@ static void reportUnreadableLibrary(NSString *path) {
  }
  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
  id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithData:data error:error];
+ if([library isKindOfClass:[NBLibrary class]]) {
+  NBLibrary *nbLib=(NBLibrary *)library;
+  nbLib.sourceText=source;
+  nbLib.sourceCiHalfColor=m33HasCiHalfColorFlag(compArgs.UTF8String)?YES:NO;
+ }
  // As Metal does: a library compiled with warnings comes with them as a CompileWarning error.
  if(library && warnings.length && error)
   *error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileWarning userInfo:@{NSLocalizedDescriptionKey:warnings}];
  return library;
 }
 - (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options completionHandler:(MTLNewLibraryCompletionHandler)handler {
+ // Delegates to the synchronous implementation, so compileArguments(options,source) and sourceText/sourceCiHalfColor
+ // recording run on this asynchronous path as well.
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
   NSError *error=nil;
   id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithSource:source options:options error:&error];

@@ -1,0 +1,67 @@
+Lower `air.convert` from `bfloat` to `bool` (`i1`), unblocking MLX `bfloat16`
+masked GEMM/GEMV and boolean reduction kernels (`gemv_masked`, `reduce`,
+`steel_gemm_masked`):
+
+- Enable `FloatFmt::BFloat` in `lower::arith::select_convert` for
+  `ConvertKind::ToBool`. `bfloat` values are already held as `(bf16 << 16)` in
+  `f32`, and hardware probing on Apple Silicon (M4 Max) confirms Metal flushes
+  `bfloat` denormals to `false` identically to `f32` (`(bits & 0x7F80_0000) != 0`,
+  matching the existing `ConvertKind::ToBool` lowering).
+- Extend `lower::arith::tests::float_to_bool_convert_is_metals_reading` with
+  `bfloat` scalar and vector test vectors covering zeros, subnormals, normals,
+  infinities, and NaNs.
+
+diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
+index cf17915..164dffa 100644
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -2387,10 +2387,14 @@ fn select_convert(
+             to,
+         });
+     }
+-    // A `float` or `half` to `bool` is Metal's measured reading. No reading exists of a `bfloat`
+-    // (whose denormals are `f32` denormals) or `double` source.
++    // A `float`, `half`, or `bfloat` to `bool` is Metal's measured reading (`bfloat` denormals
++    // flush to false like `float` denormals, measured on Apple Silicon). No reading exists of a
++    // `double` source.
+     if to.is_bool() {
+-        let measured = matches!(from.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half));
++        let measured = matches!(
++            from.float_fmt(),
++            Some(FloatFmt::F32 | FloatFmt::Half | FloatFmt::BFloat)
++        );
+         if c.src_kind != NumKind::Float || !measured || from.lanes != to.lanes {
+             return Err(not_lowered());
+         }
+diff --git a/crates/metal2vulkan/src/lower/arith/tests.rs b/crates/metal2vulkan/src/lower/arith/tests.rs
+index ce121ca..a6b0d36 100644
+--- a/crates/metal2vulkan/src/lower/arith/tests.rs
++++ b/crates/metal2vulkan/src/lower/arith/tests.rs
+@@ -4219,9 +4219,14 @@ fn float_to_bool_convert_is_metals_reading() {
+         0x7800, 0x7BFF, 0x6800, 0x7BFE, 0xFBFF, 0xF800, 0x7C00, 0xFC00, 0x7E00, 0xFE00, 0x7C01,
+         0xFC01, 0x7FFF, 0xFFFF, 0x2E66, 0xAE66, 0x3C01, 0xBBFF,
+     ];
+-    // Metal: zeros and `float` denormals are false.
++    // Metal: zeros and `float` / `bfloat` denormals are false.
+     let f32_true = |b: u64| b & 0x7F80_0000 != 0;
+     let half_true = |b: u64| b & 0x7FFF != 0;
++    let bfloat_true = |b: u64| b & 0x7F80 != 0;
++    let bfloats: [u16; 16] = [
++        0x0000, 0x8000, 0x0001, 0x8001, 0x007F, 0x807F, 0x0080, 0x8080, 0x3F80, 0xBF80, 0x7F7F,
++        0xFF7F, 0x7F80, 0xFF80, 0x7FC0, 0xFFFF,
++    ];
+     for (from, vals, truth) in [
+         (
+             float(32),
+@@ -4233,6 +4238,11 @@ fn float_to_bool_convert_is_metals_reading() {
+             halves.iter().map(|b| u64::from(*b)).collect(),
+             &half_true,
+         ),
++        (
++            bfloat(),
++            bfloats.iter().map(|b| u64::from(*b)).collect(),
++            &bfloat_true,
++        ),
+     ] {
+         for lanes in [1u8, 4] {
+             let (ff, tf) = (vec(from, lanes), vec(boolean(), lanes));

@@ -302,11 +302,16 @@ impl Heap {
         } else {
             None
         };
-        let raw = self
-            .0
-            .device
-            .new_heap_texture(&d, index.as_ref().map(|r| r.index()), self.range(), offset)
-            .map_err(|e| format!("heap texture: {e:?}"))?;
+        let slot = index.as_ref().map(|r| r.index());
+        // The runtime places images in Private memory only. A texture of a heap the host reaches keeps its range of the heap and has
+        // memory of its own: what a resource holds after another one that shares its range was written is undefined in Metal, so no
+        // caller can tell. Refused, it left MoltenVK's placement heaps with nil textures that read as zero (mpv's scaler tables).
+        let raw = if self.0.options.storage_mode() == StorageMode::Private {
+            self.0.device.new_heap_texture(&d, slot, self.range(), offset)
+        } else {
+            self.0.device.new_texture(&d, slot)
+        }
+        .map_err(|e| format!("heap texture: {e:?}"))?;
         Ok(Texture::placed(
             raw,
             descriptor.clone(),

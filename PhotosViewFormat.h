@@ -1,23 +1,55 @@
 // SPDX-License-Identifier: MIT
-// OPD2515 v0.3.0: Photos requests BGR10_XR on a view whose layer rejects it.
+// OPD2515: Photos, PhotosPicker, and other Tungsten PXGView hosts request XR10
+// pixel formats (BGR10_XR / BGRA10_XR) on wide-gamut displays without checking
+// MTLDevice.supportsExtendedXR10Formats, causing CAMetalLayer to throw
+// CAMetalLayerInvalid.
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/MTLPixelFormat.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <atomic>
+#include <cstring>
 
 namespace photosview {
 using Setter = void (*)(id, SEL, NSUInteger);
 static std::atomic<Setter> previous{nullptr};
 
-static void setFormat(id view, SEL cmd, NSUInteger value) {
-    // Pick the format before entering MTKView, so its view and layer see the same request.
-    if (value == MTLPixelFormatBGR10_XR) value = MTLPixelFormatBGRA8Unorm;
-    previous.load(std::memory_order_acquire)(view, cmd, value);
+static inline NSUInteger fallbackFormat(NSUInteger value) {
+    switch (value) {
+    case MTLPixelFormatBGRA10_XR:
+    case MTLPixelFormatBGR10_XR:
+        return MTLPixelFormatBGRA8Unorm;
+    case MTLPixelFormatBGRA10_XR_sRGB:
+    case MTLPixelFormatBGR10_XR_sRGB:
+        return MTLPixelFormatBGRA8Unorm_sRGB;
+    default:
+        return value;
+    }
 }
 
-static bool target(const char *name, NSString *bundle) {
-    return name && !strcmp(name, "Photos") && [bundle isEqualToString:@"com.apple.Photos"];
+static void setFormat(id view, SEL cmd, NSUInteger value) {
+    // Pick the format before entering MTKView, so its view and layer see the same request.
+    previous.load(std::memory_order_acquire)(view, cmd, fallbackFormat(value));
+}
+
+static inline bool deviceSupportsExtendedXR10(id device) {
+    if (!device) return false;
+    SEL sel = sel_registerName("supportsExtendedXR10Formats");
+    if (![device respondsToSelector:sel]) return false;
+    return reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(device, sel) != NO;
+}
+
+static bool target(const char *name, NSString *bundle, bool hasTungsten = false) {
+    if (!name) return false;
+    if (bundle) {
+        if (!strcmp(name, "Photos") && [bundle isEqualToString:@"com.apple.Photos"]) return true;
+        if (!strcmp(name, "PhotosPicker") && [bundle isEqualToString:@"com.apple.mobileslideshow.photospicker"]) return true;
+        if (!strcmp(name, "PhotoPicker") && [bundle isEqualToString:@"com.apple.mobileslideshow.photo-picker"]) return true;
+    }
+    // Cover any other macOS / Mac Catalyst process embedding Tungsten's PXGView,
+    // which derives BGR10_XR / BGRA10_XR solely from displayGamut == P3.
+    return hasTungsten;
 }
 
 // The plugin calls this once under the deviceForPort lock. Leave unrelated or
@@ -38,9 +70,11 @@ static bool install(Class cls) {
     return true;
 }
 
-static inline void start() {
+static inline void start(id device = nil) {
+    if (deviceSupportsExtendedXR10(device)) return;
     const char *name = getprogname();
-    if (!name || strcmp(name, "Photos") || !target(name, NSBundle.mainBundle.bundleIdentifier)) return;
+    const bool hasTungsten = objc_lookUpClass("PXGView") != Nil;
+    if (!target(name, NSBundle.mainBundle.bundleIdentifier, hasTungsten)) return;
     install(objc_lookUpClass("MTKView"));
 }
 } // namespace photosview

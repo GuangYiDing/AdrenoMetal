@@ -1,0 +1,1043 @@
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 05ac717..ba2b21a 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -16,8 +16,8 @@ use crate::kept::{Handle, Lent, Uncounted};
+ use crate::memory::BlockId;
+ use crate::over::{self, Reached, Span};
+ use crate::pipeline::{
+-    address_word, Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Place,
+-    VariantRefusal, Which, PUSH_STAGES, SQUARE,
++    address_word, Compiled, ComputePipelineState, Constant, FieldValue, Form, Interface, Kernel,
++    Partial, Place, VariantRefusal, Which, PUSH_STAGES, SQUARE,
+ };
+ use crate::record::Reach;
+ use crate::ring::CHUNK;
+@@ -26,7 +26,7 @@ use crate::texture::{Region, StorageGap, Texture, TextureObject};
+ use ash::vk;
+ use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
+ use metal2vulkan::pipeline::{
+-    grid_tile, nonuniform_region_bytes, region_bytes, DEEP_THREADGROUP, GRID_TILE_THREADS,
++    grid_tile, nonuniform_region_bytes, region_bytes, SpecKey, DEEP_THREADGROUP, GRID_TILE_THREADS,
+ };
+ use std::ops::BitOr;
+ use std::sync::Arc;
+@@ -314,6 +314,10 @@ pub(crate) enum Module {
+     Tiles,
+     /// An observing kernel's partial-threadgroups variant.
+     Partial,
++    /// An observing kernel's partial-threadgroups variant padded up to a whole multiple of its
++    /// subgroup size (`MultiRegion` 1, `NONUNIFORM` region carrying Metal's nominal size `size`,
++    /// Vulkan `WorkgroupSize` = `[padded, 1, 1]`).
++    PartialPadded,
+     /// The emulated-SIMD-group variant.
+     Emulated,
+ }
+@@ -974,7 +978,8 @@ impl ComputeCommandEncoder {
+     /// [`Limit::ThreadgroupMemory`], the imageblock's cells at the size
+     /// [`set_imageblock_size`](Self::set_imageblock_size) set counted with the lengths;
+     /// [`Gap::PartialSimdgroups`] for a threadgroup that is not whole SIMD groups of a kernel
+-    /// whose tier needs them and that has no emulated module; [`Limit::MemoryAllocations`] where the parameter ring needs a block past the device's
++    /// whose tier needs them and that has neither an emulated module nor a padded
++    /// partial-threadgroups fallback; [`Limit::MemoryAllocations`] where the parameter ring needs a block past the device's
+     /// allocation count; [`Error::Vulkan`] where the pipeline's compile, the ring or recording
+     /// fails.
+     pub fn dispatch_threadgroups(
+@@ -989,13 +994,14 @@ impl ComputeCommandEncoder {
+     /// `dispatchThreads:threadsPerThreadgroup:`: the threadgroups the grid's threads fill, the
+     /// last along an axis running only the threads left, with the grid's extent a parameter of
+     /// the kernel. A kernel that observes its threadgroup partition runs a grid that is not a
+-    /// whole number of threadgroups on its partial-threadgroups variant, and a whole one on its
++    /// whole number of threadgroups on its partial-threadgroups variant (padded up to a whole
++    /// subgroup multiple via `MultiRegion` 1 / `NONUNIFORM` when eligible), and a whole one on its
+     /// plain module, as it runs [`dispatch_threadgroups`](Self::dispatch_threadgroups).
+     ///
+     /// Err: as [`dispatch_threadgroups`](Self::dispatch_threadgroups);
+     /// [`Gap::PartialThreadgroups`] for such a grid of a kernel whose partial-threadgroups
+     /// variant the translator refused, or at a threadgroup that is not whole subgroups of a kernel
+-    /// whose tier runs only whole ones.
++    /// whose tier runs only whole ones and cannot run padded.
+     pub fn dispatch_threads(
+         &mut self,
+         threads_per_grid: [u32; 3],
+@@ -1180,7 +1186,7 @@ impl ComputeCommandEncoder {
+             lengths: &self.threadgroup_lengths,
+             imageblock: self.imageblock,
+         };
+-        let (choice, module, kernel) = decide(inner, direct, size, limits.max_shared_memory)?;
++        let (choice, module, kernel) = decide(inner, direct, size, set, limits.max_shared_memory)?;
+         let Choice {
+             local,
+             nominal,
+@@ -1350,7 +1356,8 @@ impl ComputeCommandEncoder {
+                             let count = std::array::from_fn(|axis| {
+                                 limit[axis].min(groups[axis] - base[axis])
+                             });
+-                            let region = region(base, threads, ragged)?;
++                            let region =
++                                region(base, threads, ragged || module == Module::PartialPadded)?;
+                             let bound = (&self.slots[..], &self.textures[..], &self.samplers[..]);
+                             let address = arena.map_or(0, |(address, _)| address);
+                             let regions = (&region, self.stage_in_region.as_ref(), address);
+@@ -1396,7 +1403,7 @@ impl ComputeCommandEncoder {
+         if recorded.is_ok() && module == Module::Emulated {
+             recording(&mut self.building).count(Metric::EmulatedSimdgroupDispatches);
+         }
+-        if recorded.is_ok() && module == Module::Partial {
++        if recorded.is_ok() && matches!(module, Module::Partial | Module::PartialPadded) {
+             recording(&mut self.building).count(match ragged {
+                 true => Metric::PartialVariantRaggedGrids,
+                 false => Metric::PartialVariantWholeGrids,
+@@ -1467,20 +1474,126 @@ pub(crate) fn size_checked(interface: &Interface, size: [u32; 3]) -> Result<(),
+     Ok(())
+ }
+ 
+-/// What a dispatch at threadgroup size `size`, direct over `direct` or indirect, of the content
+-/// `compiled` runs, on a device of `max` bytes of threadgroup memory, decided once for the
+-/// dispatch and for [`ComputePipelineState::prepare_dispatch`]: [`choose`]'s choice, then its
+-/// module, an observer's partial-threadgroups variant for a ragged grid, and the emulated variant
+-/// for a threadgroup that is not whole groups of a module that runs only whole ones (the
+-/// partial-threadgroups variant has none), each lowered with the state. An observer's whole grids,
+-/// threadgroup dispatches and indirect dispatches run its plain module.
+-pub(crate) fn decide(
+-    compiled: &Compiled,
++fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
++    while b != 0 {
++        let r = a % b;
++        a = b;
++        b = r;
++    }
++    a
++}
++
++/// Least common multiple of `multiples`, or `None` if empty, containing 0, or overflowing `u64`.
++pub(crate) fn lcm_multiples(multiples: &[u32]) -> Option<u64> {
++    if multiples.is_empty() {
++        return None;
++    }
++    let mut acc = 1u64;
++    for &m in multiples {
++        let m = u64::from(m);
++        if m == 0 {
++            return None;
++        }
++        let g = gcd_u64(acc, m);
++        acc = (acc / g).checked_mul(m)?;
++    }
++    Some(acc)
++}
++
++/// If an observing kernel's `Which::Partial` variant can run `choice` by padding its Vulkan
++/// `WorkgroupSize` up to a multiple of its subgroup size (`Module::PartialPadded`, `MultiRegion` 1,
++/// `NONUNIFORM` region carrying Metal's nominal size `size`), returns the padded `Choice`;
++/// otherwise `None`.
++///
++/// When `require_memory_fit` is `false`, structural eligibility succeeds even if threadgroup
++/// memory exceeds `max`, allowing the caller to report the true [`Limit::ThreadgroupMemory`]
++/// instead of misclassifying it as a subgroup-width gap.
++pub(crate) fn padded_partial_choice(
++    partial: &Interface,
++    choice: Choice,
++    size: [u32; 3],
++    required_threads: [u32; 3],
++    set: Sizes<'_>,
++    (static_length, max): (u32, u32),
++    require_memory_fit: bool,
++) -> Option<Choice> {
++    let (threads, groups, orig_ragged) = choice.direct?;
++    if choice.local != size
++        || size.contains(&0)
++        || groups.contains(&0)
++        || required_threads != [0; 3]
++    {
++        return None;
++    }
++    let threads_in_tg = size.iter().try_fold(1u64, |acc, &axis| acc.checked_mul(u64::from(axis)))?;
++    let exact_grid = if orig_ragged {
++        (0..3).all(|axis| {
++            threads[axis].div_ceil(size[axis]) == groups[axis]
++                && (groups[axis] - 1)
++                    .checked_mul(size[axis])
++                    .is_some_and(|first| first < threads[axis])
++        })
++    } else {
++        (0..3).all(|axis| groups[axis].checked_mul(size[axis]) == Some(threads[axis]))
++    };
++    if !exact_grid {
++        return None;
++    }
++    let has_multi_region = partial
++        .constants
++        .iter()
++        .any(|&(_, c)| matches!(c, Constant::MultiRegion));
++    let has_flat_local = partial
++        .constants
++        .iter()
++        .any(|&(_, c)| matches!(c, Constant::Threadgroup(SpecKey::FlatLocalSize)));
++    let has_region_field = partial
++        .fields
++        .iter()
++        .any(|f| matches!(f.value, FieldValue::DispatchRegion));
++    if !has_multi_region || !has_flat_local || !has_region_field {
++        return None;
++    }
++    let multiple = lcm_multiples(&partial.multiples)?;
++    let padded = threads_in_tg.checked_next_multiple_of(multiple)?;
++    if padded <= threads_in_tg || padded > u64::from(partial.max_total_threads) {
++        return None;
++    }
++    let padded_local = [u32::try_from(padded).ok()?, 1, 1];
++    nonuniform_region_bytes([0; 3], threads, size)?;
++    if require_memory_fit {
++        threadgroup_memory_interface(partial, set, padded_local, (static_length, max)).ok()?;
++    }
++    Some(Choice {
++        module: Module::PartialPadded,
++        local: padded_local,
++        nominal: size,
++        direct: Some((threads, groups, orig_ragged)),
++    })
++}
++
++/// Which variant's `Kernel` [`decide_interfaces`] selected.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ChosenKernel {
++    Whole,
++    Partial,
++    Emulated,
++}
++
++/// Pure dispatch variant decision over compiled interfaces, shared by [`decide`] and unit tests.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn decide_interfaces<'a>(
++    form: &Form,
+     direct: Option<Direct>,
+     size: [u32; 3],
+-    max: u32,
+-) -> Result<(Choice, Module, &Kernel), Error> {
+-    let choice = choose(&compiled.form, direct, size);
++    required_threads: [u32; 3],
++    set: Sizes<'_>,
++    (static_length, max): (u32, u32),
++    whole: &'a Interface,
++    partial: impl FnOnce(&dyn Fn(VariantRefusal) -> Error) -> Result<&'a Interface, Error>,
++    emulated: impl FnOnce(&dyn Fn(VariantRefusal) -> Error) -> Result<&'a Interface, Error>,
++) -> Result<(Choice, Module, ChosenKernel), Error> {
++    let choice = choose(form, direct, size);
+     let partial_threadgroups = |site: PartialThreadgroupsSite| {
+         Error::Unsupported(Gap::PartialThreadgroups {
+             threads_per_grid: choice.direct.map_or([0; 3], |(threads, ..)| threads),
+@@ -1491,7 +1604,7 @@ pub(crate) fn decide(
+     let refused = |why: VariantRefusal| {
+         partial_threadgroups(match why {
+             VariantRefusal::VoteWord => PartialThreadgroupsSite::VoteWord {
+-                static_length: compiled.static_length(),
++                static_length,
+                 max,
+             },
+             VariantRefusal::Translator => PartialThreadgroupsSite::Translator,
+@@ -1502,36 +1615,132 @@ pub(crate) fn decide(
+         .iter()
+         .map(|&axis| u64::from(axis))
+         .product::<u64>();
+-    // The first SIMD-group multiple of `kernel` the threadgroup is not whole groups of.
+-    let short = |kernel: &Kernel| {
+-        (kernel.interface.multiples.iter())
++    // The first SIMD-group multiple of `interface` the threadgroup is not whole groups of.
++    let short = |interface: &Interface| {
++        (interface.multiples.iter())
+             .find(|&&multiple| !threads.is_multiple_of(u64::from(multiple.max(1))))
+             .copied()
+     };
+-    let kernel = match choice.module {
+-        Module::Partial => compiled.variant_kernel(Which::Partial, refused)?,
+-        _ => &compiled.whole,
++    if choice.module == Module::Partial {
++        let iface = partial(&refused)?;
++        return match short(iface) {
++            None => Ok((choice, Module::Partial, ChosenKernel::Partial)),
++            Some(width) => {
++                // No emulated fallback exists for ragged grids; accept structurally valid padding
++                // so any threadgroup-memory overflow surfaces as `Limit::ThreadgroupMemory`.
++                if let Some(padded) = padded_partial_choice(
++                    iface,
++                    choice,
++                    size,
++                    required_threads,
++                    set,
++                    (static_length, max),
++                    false,
++                ) {
++                    return Ok((padded, Module::PartialPadded, ChosenKernel::Partial));
++                }
++                Err(partial_threadgroups(PartialThreadgroupsSite::SimdGroups {
++                    width,
++                }))
++            }
++        };
++    }
++    let Some(width) = short(whole) else {
++        return Ok((choice, choice.module, ChosenKernel::Whole));
++    };
++    let partial_simdgroups = |_: VariantRefusal| {
++        Error::Unsupported(Gap::PartialSimdgroups {
++            threads_per_threadgroup: size,
++            width,
++        })
++    };
++    let try_padded = |require_memory_fit: bool| -> Option<(Choice, Module, ChosenKernel)> {
++        if !matches!(
++            form,
++            Form::Sized {
++                partial: Partial::Beside(_)
++            }
++        ) {
++            return None;
++        }
++        let p_iface = partial(&refused).ok()?;
++        let padded = padded_partial_choice(
++            p_iface,
++            choice,
++            size,
++            required_threads,
++            set,
++            (static_length, max),
++            require_memory_fit,
++        )?;
++        Some((padded, Module::PartialPadded, ChosenKernel::Partial))
+     };
+-    match short(kernel) {
+-        None => Ok((choice, choice.module, kernel)),
+-        Some(width) if choice.module == Module::Partial => {
+-            Err(partial_threadgroups(PartialThreadgroupsSite::SimdGroups {
+-                width,
+-            }))
++    match emulated(&partial_simdgroups) {
++        Ok(emul_iface) => {
++            if threadgroup_memory_interface(emul_iface, set, choice.local, (static_length, max))
++                .is_err()
++            {
++                if let Some(padded) = try_padded(true) {
++                    return Ok(padded);
++                }
++            }
++            // Preserve zero-group no-op and normal Limit(ThreadgroupMemory) reporting.
++            Ok((choice, Module::Emulated, ChosenKernel::Emulated))
+         }
+-        Some(width) => {
+-            let partial_simdgroups = |_: VariantRefusal| {
+-                Error::Unsupported(Gap::PartialSimdgroups {
+-                    threads_per_threadgroup: size,
+-                    width,
+-                })
+-            };
+-            let emulated = compiled.variant_kernel(Which::Emulated, partial_simdgroups)?;
+-            Ok((choice, Module::Emulated, emulated))
++        Err(err @ Error::Unsupported(Gap::PartialSimdgroups { .. })) => {
++            if let Some(padded) = try_padded(false) {
++                return Ok(padded);
++            }
++            Err(err)
+         }
++        Err(err) => Err(err),
+     }
+ }
+ 
++/// What a dispatch at threadgroup size `size`, direct over `direct` or indirect, of the content
++/// `compiled` runs, on a device of `max` bytes of threadgroup memory, decided once for the
++/// dispatch and for [`ComputePipelineState::prepare_dispatch`]: [`choose`]'s choice, then its
++/// module, an observer's partial-threadgroups variant for a ragged grid, and the emulated variant
++/// (or padded partial-threadgroups variant on hardware subgroups when `Emulated` exceeds `max`
++/// threadgroup memory or is unavailable) for a threadgroup that is not whole groups of a module
++/// that runs only whole ones, each lowered with the state. An observer's whole grids,
++/// threadgroup dispatches and indirect dispatches run its plain module.
++pub(crate) fn decide<'a>(
++    compiled: &'a Compiled,
++    direct: Option<Direct>,
++    size: [u32; 3],
++    set: Sizes<'_>,
++    max: u32,
++) -> Result<(Choice, Module, &'a Kernel), Error> {
++    let mut partial_kernel: Option<&'a Kernel> = None;
++    let mut emulated_kernel: Option<&'a Kernel> = None;
++    let (choice, module, chosen) = decide_interfaces(
++        &compiled.form,
++        direct,
++        size,
++        compiled.required_threads(),
++        set,
++        (compiled.static_length(), max),
++        &compiled.whole.interface,
++        |refused| {
++            let k = compiled.variant_kernel(Which::Partial, refused)?;
++            partial_kernel = Some(k);
++            Ok(&k.interface)
++        },
++        |refused| {
++            let k = compiled.variant_kernel(Which::Emulated, refused)?;
++            emulated_kernel = Some(k);
++            Ok(&k.interface)
++        },
++    )?;
++    let kernel = match chosen {
++        ChosenKernel::Whole => &compiled.whole,
++        ChosenKernel::Partial => partial_kernel.expect("decide_interfaces resolved Partial"),
++        ChosenKernel::Emulated => emulated_kernel.expect("decide_interfaces resolved Emulated"),
++    };
++    Ok((choice, module, kernel))
++}
++
+ /// What an encoder sets that sizes its dispatches' threadgroup memory: the threadgroup memory
+ /// lengths by index (`setThreadgroupMemoryLength:atIndex:`), and the imageblock size
+ /// (`setImageblockWidth:height:`).
+@@ -1596,14 +1805,23 @@ pub(crate) fn threadgroup_memory(
+     set: Sizes<'_>,
+     local: [u32; 3],
+     (static_length, max): (u32, u32),
++) -> Result<Lengths, Error> {
++    threadgroup_memory_interface(&kernel.interface, set, local, (static_length, max))
++}
++
++pub(crate) fn threadgroup_memory_interface(
++    interface: &Interface,
++    set: Sizes<'_>,
++    local: [u32; 3],
++    (static_length, max): (u32, u32),
+ ) -> Result<Lengths, Error> {
+     let mut lengths = Lengths::default();
+-    for (word, &index) in (lengths.words.iter_mut()).zip(&kernel.interface.threadgroups) {
++    for (word, &index) in (lengths.words.iter_mut()).zip(&interface.threadgroups) {
+         let length = threadgroup_length(set.lengths, index);
+         *word = length.checked_next_multiple_of(16).unwrap_or(u32::MAX);
+         lengths.count += 1;
+     }
+-    let imageblock = match kernel.interface.imageblock {
++    let imageblock = match interface.imageblock {
+         Some(cell_bytes) => {
+             lengths.imageblock = set.imageblock;
+             let [width, height] = set.imageblock.map(u64::from);
+@@ -1612,7 +1830,7 @@ pub(crate) fn threadgroup_memory(
+         None => 0,
+     };
+     let threads = local.iter().map(|&axis| u64::from(axis)).product::<u64>();
+-    let length = (kernel.interface.memory).bytes(lengths.as_slice(), imageblock, threads);
++    let length = (interface.memory).bytes(lengths.as_slice(), imageblock, threads);
+     if length > u64::from(max) {
+         return Err(Error::Limit(Limit::ThreadgroupMemory {
+             length,
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index f696301..8e4d98e 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -125,8 +125,12 @@ pub struct DispatchVariant {
+ 
+ impl DispatchVariant {
+     /// Its `VkPipeline`'s key among its kernel's variants.
+-    fn key(&self) -> Key<'_> {
+-        (self.local, &self.lengths, self.module == Module::Tiles)
++    pub(crate) fn key(&self) -> Key<'_> {
++        (
++            self.local,
++            &self.lengths,
++            matches!(self.module, Module::Tiles | Module::PartialPadded),
++        )
+     }
+ }
+ 
+@@ -141,6 +145,15 @@ impl DispatchVariant {
+             lengths: Lengths::default(),
+         }
+     }
++
++    pub(crate) fn for_module(content: u64, module: Module, local: [u32; 3]) -> DispatchVariant {
++        DispatchVariant {
++            content,
++            module,
++            local,
++            lengths: Lengths::default(),
++        }
++    }
+ }
+ 
+ /// Metal's `maxTotalThreadsPerThreadgroup` of a kernel nothing bounds: Apple's 1024, which only a
+@@ -829,9 +842,10 @@ pub(crate) enum Constant {
+     /// The explicit imageblock's width (0) or height (1), as the encoder set it
+     /// (`Lengths::imageblock`).
+     Imageblock(usize),
+-    /// `MultiRegion`: 1 for a kernel's grid tiles ([`Variant::tiles`]), whose regions carry the
+-    /// tile; 0 for every other launch, whose region states the pipeline's own threadgroup size,
+-    /// so the kernel takes `L` from its workgroup size and reads no decode.
++    /// `MultiRegion`: 1 for a kernel's grid tiles or a padded partial-threadgroups dispatch
++    /// ([`Variant::tiles`]), whose regions carry the tile or nominal threadgroup size; 0 for every
++    /// other launch, whose region states the pipeline's own threadgroup size, so the kernel takes
++    /// `L` from its workgroup size and reads no decode.
+     MultiRegion,
+ }
+ 
+@@ -949,12 +963,12 @@ pub(crate) enum FieldValue {
+ }
+ 
+ /// A `VkPipeline`'s specialization: the threadgroup size, the threadgroup memory lengths in the
+-/// order of [`Interface::threadgroups`] with the imageblock's size, and whether it runs a kernel's
+-/// grid tiles.
++/// order of [`Interface::threadgroups`] with the imageblock's size, and whether `MultiRegion` is 1
++/// (grid tiles or padded partial threadgroups).
+ pub(crate) struct Variant {
+     pub(crate) size: [u32; 3],
+     pub(crate) lengths: Lengths,
+-    /// The launches are a kernel's grid tiles (`MultiRegion` 1).
++    /// `MultiRegion` 1 (grid tiles or padded partial threadgroups).
+     pub(crate) tiles: bool,
+ }
+ 
+@@ -1306,7 +1320,7 @@ impl Compiled {
+         let size = self.declared_size(descriptor)?;
+         let ragged = Dispatch::Threads(size.map(|axis| axis.saturating_add(1)));
+         self.sized_key(ragged, size)
+-            .filter(|key| key.module == Module::Partial)
++            .filter(|key| matches!(key.module, Module::Partial | Module::PartialPadded))
+     }
+ 
+     /// The size an observing kernel's state gives its dispatches: the descriptor's
+@@ -2100,8 +2114,11 @@ impl ComputePipelineState {
+     /// dispatches whose keys are equal run one `VkPipeline`, so a pre-pass that calls
+     /// `prepare_dispatch` once for each key it has not met makes each pipeline once. What the
+     /// decision does not read does not change the key: the size of an observing kernel's grid
+-    /// beyond whether its last threadgroups are partial, or a tiling kernel's direct grid and
+-    /// threadgroup size.
++    /// beyond whether its last threadgroups are partial (and whether `groups * size` fits in 32
++    /// bits for padded partial threadgroups), or a tiling kernel's direct grid and threadgroup
++    /// size. Threadgroup memory lengths may also switch a non-multiple-of-subgroup dispatch from
++    /// `Module::Emulated` to `Module::PartialPadded` when emulated scratch exceeds
++    /// `max_shared_memory`.
+     ///
+     /// With the key, whether its `VkPipeline` is made, so a pre-pass can leave a made one alone:
+     /// read from the kernel's first eight variants with no lock, and past them under the short
+@@ -2292,6 +2309,11 @@ impl Compiled {
+         self.answers.static_threadgroup_memory_length
+     }
+ 
++    /// `requiredThreadsPerThreadgroup` declared on the content (`[0; 3]` when undeclared).
++    pub(crate) fn required_threads(&self) -> [u32; 3] {
++        self.answers.required_threads_per_threadgroup
++    }
++
+     /// The content's `which` variant, where it has one.
+     fn variant(&self, which: Which) -> Option<&Lowered> {
+         match (which, &self.form) {
+@@ -2328,7 +2350,7 @@ impl Compiled {
+     fn kernel_of(&self, module: Module) -> Option<&Kernel> {
+         let which = match module {
+             Module::Whole | Module::Tiles => return Some(&self.whole),
+-            Module::Partial => Which::Partial,
++            Module::Partial | Module::PartialPadded => Which::Partial,
+             Module::Emulated => Which::Emulated,
+         };
+         match self.variant(which)? {
+@@ -2391,7 +2413,7 @@ impl Compiled {
+             return None;
+         }
+         let max = self.core.limits.max_shared_memory;
+-        let (choice, module, kernel) = decide(self, dispatch.direct(size), size, max).ok()?;
++        let (choice, module, kernel) = decide(self, dispatch.direct(size), size, set, max).ok()?;
+         if (choice.direct).is_some_and(|(_, groups, _)| groups.contains(&0)) {
+             return None;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/choice.rs b/crates/metal2vulkan-runtime/src/tests/choice.rs
+index e74bf40..01b1231 100644
+--- a/crates/metal2vulkan-runtime/src/tests/choice.rs
++++ b/crates/metal2vulkan-runtime/src/tests/choice.rs
+@@ -9,10 +9,17 @@
+ //! its threads, so every workgroup is within the floor's `maxComputeWorkGroupSize`, whatever the
+ //! threadgroup size.
+ 
+-use crate::encoder::{choose, image_tile, Choice, Direct, Dispatch, Module};
++use crate::encoder::{
++    choose, decide_interfaces, image_tile, lcm_multiples, padded_partial_choice, Choice,
++    ChosenKernel, Direct, Dispatch, Module, Sizes,
++};
++use crate::error::{Error, Gap, KernelInputKind, PartialThreadgroupsSite};
+ use crate::floor::{WORKGROUP_INVOCATIONS, WORKGROUP_SIZE};
+-use crate::pipeline::{Form, Partial, SQUARE};
+-use metal2vulkan::pipeline::{grid_tile, DEEP_THREADGROUP, GRID_TILE_THREADS};
++use crate::pipeline::{
++    Constant, DispatchVariant, Field, FieldValue, Form, Interface, Lowered, Memory, OwnMemory,
++    Partial, Place, VariantRefusal, SQUARE,
++};
++use metal2vulkan::pipeline::{grid_tile, SpecKey, DEEP_THREADGROUP, GRID_TILE_THREADS};
+ 
+ /// A `dispatchThreads` grid of `threads` in threadgroups of `size`.
+ fn threads_of(threads: [u32; 3], size: [u32; 3]) -> Direct {
+@@ -291,3 +298,368 @@ fn a_prepared_dispatch_takes_the_grid_its_call_forms() {
+     assert_eq!(Dispatch::Indirect.direct(size), None);
+     assert_eq!(choose(&sized, None, size).module, Module::Whole);
+ }
++
++fn wave64_partial_interface(vote: u32, max_total_threads: u32) -> Interface {
++    Interface {
++        buffers: Vec::new(),
++        textures: Vec::new(),
++        storage_reads: Vec::new(),
++        formatless: Vec::new(),
++        numbered: Vec::new(),
++        constexprs: Vec::new(),
++        reads_unbound: false,
++        writes_unbound: false,
++        unbound_storage: false,
++        has_effects: true,
++        push_len: 32,
++        block_len: 0,
++        block_address: 0,
++        fields: vec![Field {
++            place: Place::Push(0),
++            value: FieldValue::DispatchRegion,
++        }],
++        stage_in_region: false,
++        private_arena: None,
++        imageblock: None,
++        constants: vec![
++            (0, Constant::Threadgroup(SpecKey::FlatLocalSize)),
++            (1, Constant::MultiRegion),
++        ],
++        threadgroups: vec![0, 1],
++        max_total_threads,
++        metal_max_total_threads: 1024,
++        memory: Memory {
++            own: OwnMemory::Static(0),
++            vote,
++        },
++        multiples: vec![64],
++        required_subgroup_size: Some(64),
++        stage_flags: ash::vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS,
++    }
++}
++
++#[test]
++fn lcm_multiples_handles_valid_and_invalid_inputs() {
++    assert_eq!(lcm_multiples(&[]), None);
++    assert_eq!(lcm_multiples(&[0]), None);
++    assert_eq!(lcm_multiples(&[64, 0]), None);
++    assert_eq!(lcm_multiples(&[64]), Some(64));
++    assert_eq!(lcm_multiples(&[32, 64]), Some(64));
++    assert_eq!(lcm_multiples(&[64, 128]), Some(128));
++    assert_eq!(lcm_multiples(&[12, 18]), Some(36));
++    assert_eq!(lcm_multiples(&[u32::MAX, u32::MAX - 1, u32::MAX - 2]), None);
++}
++
++#[test]
++fn padded_partial_choice_rescues_wave64_tg992_and_enforces_invariants() {
++    let sized = Form::Sized {
++        partial: Partial::Absent,
++    };
++    let iface = wave64_partial_interface(0, 1024);
++    let set_992 = Sizes {
++        lengths: &[(0, 992 * 16), (1, 992 * 16)],
++        imageblock: [1, 1],
++    };
++
++    // 1. CoreRE reducePointCloudToAABB: tg=992 with 31,744 B on 32 KiB Wave64 GPU.
++    let size = [992, 1, 1];
++    let c = choose(&sized, Dispatch::Threadgroups([1, 1, 1]).direct(size), size);
++    let padded = padded_partial_choice(&iface, c, size, [0; 3], set_992, (0, 32768), true)
++        .expect("tg=992 must pad to [1024, 1, 1]");
++    assert_eq!(padded.module, Module::PartialPadded);
++    assert_eq!(padded.local, [1024, 1, 1]);
++    assert_eq!(padded.nominal, [992, 1, 1]);
++    assert_eq!(padded.direct, Some(([992, 1, 1], [1, 1, 1], false)));
++
++    // 2. 2D multi-group, 2D ragged, 3D, and deep shapes all pad to [1024, 1, 1] with exact nominal.
++    for (dispatch, s, want_ragged) in [
++        (Dispatch::Threadgroups([2, 3, 1]), [31, 32, 1], false),
++        (Dispatch::Threads([50, 50, 1]), [31, 32, 1], true),
++        (Dispatch::Threadgroups([2, 1, 1]), [2, 2, 248], false),
++        (Dispatch::Threadgroups([1, 1, 2]), [1, 1, 992], false),
++        (Dispatch::Threads([984, 1, 1]), [992, 1, 1], true),
++    ] {
++        let ch = choose(&sized, dispatch.direct(s), s);
++        let p = padded_partial_choice(&iface, ch, s, [0; 3], set_992, (0, 32768), true)
++            .expect("valid shape must pad");
++        assert_eq!(p.module, Module::PartialPadded);
++        assert_eq!(p.local, [1024, 1, 1]);
++        assert_eq!(p.nominal, s);
++        assert_eq!(p.direct.map(|(_, _, r)| r), Some(want_ragged));
++    }
++
++    // 3. Vote word boundary (4 B): 32,752 + 4 = 32,756 <= 32,768 passes; 32,768 + 4 = 32,772 fails
++    // when require_memory_fit is true, and succeeds structurally when require_memory_fit is false.
++    let iface_vote = wave64_partial_interface(4, 1024);
++    let set_32752 = Sizes {
++        lengths: &[(0, 16384), (1, 16368)],
++        imageblock: [1, 1],
++    };
++    let set_32768 = Sizes {
++        lengths: &[(0, 16384), (1, 16384)],
++        imageblock: [1, 1],
++    };
++    assert!(padded_partial_choice(&iface_vote, c, size, [0; 3], set_32752, (0, 32768), true).is_some());
++    assert!(padded_partial_choice(&iface_vote, c, size, [0; 3], set_32768, (0, 32768), true).is_none());
++    assert!(padded_partial_choice(&iface_vote, c, size, [0; 3], set_32768, (0, 32768), false).is_some());
++
++    // 4. Overflow on groups * size > u32::MAX must be rejected.
++    let overflow = choose(
++        &sized,
++        Dispatch::Threadgroups([u32::MAX, 1, 1]).direct(size),
++        size,
++    );
++    assert!(padded_partial_choice(&iface, overflow, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    // 5. Zero-group dispatch, zero-axis size, local != size, inconsistent ragged upper bound,
++    // and already-aligned sizes must be rejected.
++    let zero_g = choose(&sized, Dispatch::Threadgroups([0, 1, 1]).direct(size), size);
++    assert!(padded_partial_choice(&iface, zero_g, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    let mismatched_local = Choice {
++        local: [1, 1, 1],
++        ..c
++    };
++    assert!(padded_partial_choice(&iface, mismatched_local, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    let bad_ragged_upper = Choice {
++        direct: Some(([5000, 1, 1], [1, 1, 1], true)),
++        ..c
++    };
++    assert!(padded_partial_choice(&iface, bad_ragged_upper, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    let aligned = [1024, 1, 1];
++    let aligned_c = choose(&sized, Dispatch::Threadgroups([1, 1, 1]).direct(aligned), aligned);
++    assert!(padded_partial_choice(&iface, aligned_c, aligned, [0; 3], set_992, (0, 32768), true).is_none());
++
++    // 6. Indirect dispatch, requiredThreadsPerThreadgroup, and padded > max_total_threads rejected.
++    let indirect = choose(&sized, None, size);
++    assert!(padded_partial_choice(&iface, indirect, size, [0; 3], set_992, (0, 32768), true).is_none());
++    assert!(padded_partial_choice(&iface, c, size, size, set_992, (0, 32768), true).is_none());
++    let capped = wave64_partial_interface(0, 992);
++    assert!(padded_partial_choice(&capped, c, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    // 7. Missing MultiRegion, FlatLocalSize, DispatchRegion, or empty multiples rejected.
++    let mut no_mr = wave64_partial_interface(0, 1024);
++    no_mr.constants.retain(|&(_, k)| !matches!(k, Constant::MultiRegion));
++    assert!(padded_partial_choice(&no_mr, c, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    let mut no_flat = wave64_partial_interface(0, 1024);
++    no_flat.constants.retain(|&(_, k)| !matches!(k, Constant::Threadgroup(SpecKey::FlatLocalSize)));
++    assert!(padded_partial_choice(&no_flat, c, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    let mut no_field = wave64_partial_interface(0, 1024);
++    no_field.fields.clear();
++    assert!(padded_partial_choice(&no_field, c, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    let mut no_mult = wave64_partial_interface(0, 1024);
++    no_mult.multiples.clear();
++    assert!(padded_partial_choice(&no_mult, c, size, [0; 3], set_992, (0, 32768), true).is_none());
++
++    // 8. DispatchVariant keys for Partial (MultiRegion=0) and PartialPadded (MultiRegion=1) must not alias.
++    let v_partial = DispatchVariant::for_module(7, Module::Partial, [1024, 1, 1]);
++    let v_padded = DispatchVariant::for_module(7, Module::PartialPadded, [1024, 1, 1]);
++    assert_ne!(v_partial, v_padded);
++    assert_eq!(v_partial.key().2, false);
++    assert_eq!(v_padded.key().2, true);
++}
++
++fn wave64_emulated_interface(per_simdgroup: u32) -> Interface {
++    let mut iface = wave64_partial_interface(0, 1024);
++    iface.multiples.clear();
++    iface.required_subgroup_size = None;
++    iface.stage_flags = ash::vk::PipelineShaderStageCreateFlags::empty();
++    iface.memory = Memory {
++        own: OwnMemory::Emulated {
++            arena: None,
++            per_simdgroup,
++        },
++        vote: 0,
++    };
++    iface
++}
++
++#[test]
++fn decide_interfaces_covers_partial_padded_fallbacks_and_error_preservation() {
++    let beside_form = Form::Sized {
++        partial: Partial::Beside(Box::new(Lowered::Refused(VariantRefusal::Translator))),
++    };
++    let absent_form = Form::Sized {
++        partial: Partial::Absent,
++    };
++    let whole = wave64_partial_interface(0, 1024);
++    let partial = wave64_partial_interface(0, 1024);
++    let partial_vote = wave64_partial_interface(4, 1024);
++    let emulated = wave64_emulated_interface(512);
++    let set_992 = Sizes {
++        lengths: &[(0, 992 * 16), (1, 992 * 16)],
++        imageblock: [1, 1],
++    };
++    let set_small = Sizes {
++        lengths: &[(0, 1024), (1, 1024)],
++        imageblock: [1, 1],
++    };
++    let set_overflow = Sizes {
++        lengths: &[(0, 16384), (1, 16384)],
++        imageblock: [1, 1],
++    };
++
++    // 1. Whole grid at aligned tg=1024 stays Whole without touching variants.
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threadgroups([1, 1, 1]).direct([1024, 1, 1]),
++        [1024, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| unreachable!("whole aligned must not query partial"),
++        |_| unreachable!("whole aligned must not query emulated"),
++    )
++    .expect("aligned whole");
++    assert_eq!((c.local, m, k), ([1024, 1, 1], Module::Whole, ChosenKernel::Whole));
++
++    // 2. Whole grid at tg=992 with small TGMEM stays Emulated (2048 + 31*512 = 17920 <= 32768).
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threadgroups([1, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_small,
++        (0, 32768),
++        &whole,
++        |_| unreachable!("fitting emulated must not query partial"),
++        |_| Ok(&emulated),
++    )
++    .expect("fitting emulated");
++    assert_eq!((c.local, m, k), ([992, 1, 1], Module::Emulated, ChosenKernel::Emulated));
++
++    // 3. CoreRE tg=992 with 31,744 B: Emulated overflows (47,616 > 32,768) -> rescues to PartialPadded!
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threadgroups([1, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| Ok(&partial),
++        |_| Ok(&emulated),
++    )
++    .expect("tg=992 31744B must rescue to PartialPadded");
++    assert_eq!((c.local, c.nominal, m, k), ([1024, 1, 1], [992, 1, 1], Module::PartialPadded, ChosenKernel::Partial));
++
++    // 4. Zero-group dispatch at tg=992 preserves Emulated so encoder records zero-group no-op!
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threadgroups([0, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| Ok(&partial),
++        |_| Ok(&emulated),
++    )
++    .expect("zero-group preserves Emulated");
++    assert_eq!((c.local, m, k), ([992, 1, 1], Module::Emulated, ChosenKernel::Emulated));
++
++    // 5. Partial::Absent gates off PartialPadded even when Emulated overflows.
++    let (_, m, k) = decide_interfaces(
++        &absent_form,
++        Dispatch::Threadgroups([1, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| unreachable!("Partial::Absent must not query partial"),
++        |_| Ok(&emulated),
++    )
++    .expect("Partial::Absent stays Emulated");
++    assert_eq!((m, k), (Module::Emulated, ChosenKernel::Emulated));
++
++    // 6. Emulated refused with Gap::PartialSimdgroups -> rescues to PartialPadded!
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threadgroups([1, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| Ok(&partial),
++        |refused| Err(refused(VariantRefusal::Translator)),
++    )
++    .expect("Gap::PartialSimdgroups rescues to PartialPadded");
++    assert_eq!((c.local, m, k), ([1024, 1, 1], Module::PartialPadded, ChosenKernel::Partial));
++
++    // 7. Non-PartialSimdgroups error (Unsupplied / Translation) on Emulated is NEVER swallowed!
++    let err = decide_interfaces(
++        &beside_form,
++        Dispatch::Threadgroups([1, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| unreachable!("KernelInput error must not fall back to PartialPadded"),
++        |_| Err(Error::Unsupported(Gap::KernelInput { kind: KernelInputKind::Workgroup })),
++    )
++    .expect_err("KernelInput must propagate");
++    assert!(matches!(err, Error::Unsupported(Gap::KernelInput { kind: KernelInputKind::Workgroup })));
++
++    // 8. Ragged Module::Partial at tg=992 rescues to PartialPadded.
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threads([984, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| Ok(&partial),
++        |_| unreachable!("ragged partial must not query emulated"),
++    )
++    .expect("ragged tg=992 rescues to PartialPadded");
++    assert_eq!((c.local, c.nominal, m, k), ([1024, 1, 1], [992, 1, 1], Module::PartialPadded, ChosenKernel::Partial));
++    assert_eq!(c.direct, Some(([984, 1, 1], [1, 1, 1], true)));
++
++    // 9. Ragged Module::Partial at tg=992 with vote=4 and 32768 B (32772 > 32768): must return
++    // Ok(PartialPadded) so encoder.rs reports Limit::ThreadgroupMemory instead of Gap::PartialThreadgroups!
++    let (c, m, k) = decide_interfaces(
++        &beside_form,
++        Dispatch::Threads([984, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [0; 3],
++        set_overflow,
++        (0, 32768),
++        &whole,
++        |_| Ok(&partial_vote),
++        |_| unreachable!(),
++    )
++    .expect("ragged TGMEM overflow must defer to Limit::ThreadgroupMemory");
++    assert_eq!((c.local, m, k), ([1024, 1, 1], Module::PartialPadded, ChosenKernel::Partial));
++
++    // 10. Ragged Module::Partial structurally ineligible (requiredThreadsPerThreadgroup set)
++    // still returns Gap::PartialThreadgroups { site: SimdGroups { width: 64 } }.
++    let err = decide_interfaces(
++        &beside_form,
++        Dispatch::Threads([984, 1, 1]).direct([992, 1, 1]),
++        [992, 1, 1],
++        [992, 1, 1],
++        set_992,
++        (0, 32768),
++        &whole,
++        |_| Ok(&partial),
++        |_| unreachable!(),
++    )
++    .expect_err("required_threads blocks PartialPadded");
++    assert!(matches!(
++        err,
++        Error::Unsupported(Gap::PartialThreadgroups {
++            site: PartialThreadgroupsSite::SimdGroups { width: 64 },
++            ..
++        })
++    ));
++}
+diff --git a/crates/metal2vulkan/src/lower/dispatch/tests.rs b/crates/metal2vulkan/src/lower/dispatch/tests.rs
+index a5eb495..33abee8 100644
+--- a/crates/metal2vulkan/src/lower/dispatch/tests.rs
++++ b/crates/metal2vulkan/src/lower/dispatch/tests.rs
+@@ -634,6 +634,99 @@ fn partial_object_threadgroups_match_metal() {
+     }
+ }
+ 
++/// Padded partial threadgroups (`Module::PartialPadded` contract): under `LocalSizeForm::Flat` and
++/// `SubgroupSize::W64`, specializing `WorkgroupSize = [padded, 1, 1]` where `padded` is `volume(l)`
++/// rounded up to a multiple of 64 while carrying Metal's nominal `l` in a `MultiRegion = 1`
++/// `NONUNIFORM` region (including non-zero `base` chunk offsets) runs every Metal thread of
++/// whole and ragged 1D/2D/3D/deep grids exactly once with exact Metal builtins, and marks all
++/// padded tail invocations not live.
++#[test]
++fn padded_partial_threadgroups_match_metal_on_wave64() {
++    let mut dp = plan(LocalSizeForm::Flat, true);
++    dp.partial_groups = true;
++    let m = module(&dp);
++    let words = record_words() + 1;
++    let cases: &[([u32; 3], [u32; 3], [u32; 3])] = &[
++        // (base, threads, nominal l)
++        ([0, 0, 0], [96, 1, 1], [96, 1, 1]),       // 1D odd-32 whole -> padded 128
++        ([0, 0, 0], [100, 1, 1], [96, 1, 1]),      // 1D odd-32 ragged -> padded 128
++        ([0, 0, 0], [62, 2, 1], [31, 2, 1]),       // 2D non-32 multi-group -> padded 64
++        ([0, 0, 0], [50, 3, 1], [31, 2, 1]),       // 2D non-32 ragged -> padded 64
++        ([0, 0, 0], [4, 2, 17], [2, 2, 17]),       // 3D -> padded 128
++        ([0, 0, 0], [1, 1, 96], [1, 1, 96]),       // deep 1x1x96 -> padded 128
++        ([2, 1, 0], [155, 6, 1], [31, 2, 1]),      // non-zero base chunk offset
++        ([0, 0, 0], [992, 1, 1], [992, 1, 1]),     // CoreRE iPhone Duo tg=992 -> padded 1024
++    ];
++    for &(base, threads, l) in cases {
++        let nominal_vol = l.iter().product::<u32>();
++        let padded = nominal_vol.next_multiple_of(64);
++        assert!(padded > nominal_vol, "test case must actually pad: {l:?}");
++        let total_groups: [u32; 3] = std::array::from_fn(|i| threads[i].div_ceil(l[i]));
++        let chunk_groups: [u32; 3] = std::array::from_fn(|i| total_groups[i] - base[i]);
++        let count = chunk_groups.iter().product::<u32>() * padded;
++        let mut spec = BTreeMap::new();
++        spec.extend(crate::pipeline::threadgroup_constants([padded, 1, 1]));
++        spec.insert(SpecKey::MultiRegion, 1);
++        let push = nonuniform_region_bytes(base, threads, l).expect("pack");
++        let res = Resources {
++            buffers: vec![Buffer {
++                slot: Some(ResourceSlot {
++                    stage: Stage::Kernel,
++                    kind: ResourceKind::Buffer,
++                    index: 0,
++                }),
++                address: None,
++                bytes: vec![0; count as usize * words * 4],
++            }],
++            push: push.to_vec(),
++            spec,
++        };
++        let cfg = Config {
++            workgroups: chunk_groups,
++            subgroup: SubgroupSize::W64,
++            ..Config::default()
++        };
++        let out = run(&m, &cfg, res).expect("run");
++        let w: Vec<u32> = out.buffers[0]
++            .as_chunks::<4>()
++            .0
++            .iter()
++            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
++            .collect();
++        let mut seen: BTreeMap<[u32; 3], Vec<u32>> = BTreeMap::new();
++        let mut dead = 0u32;
++        for rec in w.chunks(words) {
++            if rec[0] == 0 {
++                dead += 1;
++                continue;
++            }
++            let vals = rec[1..].to_vec();
++            let p = position(&vals);
++            assert!(seen.insert(p, vals).is_none(), "{p:?} twice");
++        }
++        let expected_live: u32 = (0..3)
++            .map(|i| threads[i] - base[i] * l[i])
++            .product();
++        assert_eq!(
++            seen.len(),
++            expected_live as usize,
++            "base={base:?} threads={threads:?} l={l:?}"
++        );
++        assert_eq!(
++            dead,
++            count - expected_live,
++            "padded tail invocations must be dead: base={base:?} threads={threads:?} l={l:?}"
++        );
++        for (p, rec) in seen {
++            assert_eq!(
++                rec,
++                metal(p, threads, l),
++                "base={base:?} threads={threads:?} l={l:?}: {p:?}"
++            );
++        }
++    }
++}
++
+ /// The nominal size packs 1..=1024 per axis and refuses 0 or more; the region field is `(base,
+ /// nominal)`, `(threads, 0)`.
+ #[test]

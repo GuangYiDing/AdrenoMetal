@@ -1,0 +1,170 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index e7fe53b..09dbabd 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -705,6 +705,47 @@ impl CommandBuffer {
+         Ok(())
+     }
+ 
++    /// Discards an enqueued-but-uncommitted command buffer from its queue's FIFO so subsequent
++    /// command buffers on the same queue are not permanently wedged behind it. No-op if never
++    /// enqueued or already committed.
++    pub fn discard_uncommitted(&self) {
++        let core = {
++            let state = self.state();
++            if state.status != CommandBufferStatus::Enqueued {
++                return;
++            }
++            let Some(building) = state.building.as_ref() else {
++                return;
++            };
++            Arc::clone(building.device.core())
++        };
++        let mut work = core.work.lock();
++        let (removed, pruned, building) = {
++            let mut state = self.state();
++            if state.building.is_none() || state.status != CommandBufferStatus::Enqueued {
++                (false, None, None)
++            } else {
++                let (removed, pruned) = if work.closed() {
++                    (false, None)
++                } else {
++                    work.discard_uncommitted(&self.inner)
++                };
++                let building = state.building.take();
++                state.status = CommandBufferStatus::Error;
++                state.error.get_or_insert(CommandBufferError::NotRun);
++                self.inner.changed.notify_all();
++                (removed, pruned, building)
++            }
++        };
++        drop(work);
++        drop(pruned);
++        drop(building);
++        if removed {
++            core.work.wake();
++        }
++    }
++
+     /// `commit`: hands the command buffer to the submit thread and returns. Where nothing is held,
+     /// submission follows the device's commit order, and whatever is ready goes in one
+     /// `vkQueueSubmit2`. A commit after a loss ends at once with
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index aa9524c..e517b37 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -129,6 +129,27 @@ impl Event {
+     pub fn device(&self) -> &Device {
+         &self.device
+     }
++
++    /// Monotonically raises the host floor of this event to `value`, waking any command buffer
++    /// segments held on this event (and firing any shared-event listeners reached). A value not
++    /// above the current floor is a no-op.
++    pub fn advance_floor(&self, value: u64) {
++        let inner = &self.inner;
++        let reached = {
++            let mut state = lock(&inner.state);
++            if value <= state.floor {
++                return;
++            }
++            state.floor = value;
++            inner.changed.notify_all();
++            state.listeners.iter().any(|(at, _)| *at <= value)
++        };
++        let core = &inner.core;
++        core.work.poke();
++        if reached {
++            core.done.fire(core, Arc::clone(inner));
++        }
++    }
+ }
+ 
+ impl SharedEvent {
+@@ -145,21 +166,7 @@ impl SharedEvent {
+     /// nothing. The semaphore is never signalled from the host. Segments the submit thread holds
+     /// and host waits that the new value meets go on, and listeners it reaches run.
+     pub fn set_signaled_value(&self, value: u64) {
+-        let inner = &self.event.inner;
+-        let reached = {
+-            let mut state = lock(&inner.state);
+-            if value <= state.floor {
+-                return;
+-            }
+-            state.floor = value;
+-            inner.changed.notify_all();
+-            state.listeners.iter().any(|(at, _)| *at <= value)
+-        };
+-        let core = &inner.core;
+-        core.work.poke();
+-        if reached {
+-            core.done.fire(core, Arc::clone(inner));
+-        }
++        self.event.advance_floor(value);
+     }
+ 
+     /// `waitUntilSignaledValue:timeoutMS:`: true once [`signaled_value`](Self::signaled_value)
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 5de5c09..f48ce77 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -1685,6 +1685,39 @@ impl WorkState {
+         self.push(cb);
+     }
+ 
++    /// Removes an uncommitted enqueued placeholder for `cb` from its queue's FIFO so later
++    /// entries are not permanently blocked behind it. Returns whether an entry was removed and
++    /// any now-empty FIFO's queue handle to drop outside the work lock.
++    pub(crate) fn discard_uncommitted(
++        &mut self,
++        cb: &Arc<CbInner>,
++    ) -> (bool, Option<Arc<QueueInner>>) {
++        let Some(index) = self
++            .fifos
++            .iter()
++            .position(|fifo| Arc::ptr_eq(&fifo.queue, &cb.queue))
++        else {
++            return (false, None);
++        };
++        let fifo = &mut self.fifos[index];
++        let before = fifo.entries.len();
++        fifo.entries
++            .retain(|entry| !(Arc::ptr_eq(&entry.cb, cb) && entry.pending.is_none()));
++        if fifo.entries.len() == before {
++            return (false, None);
++        }
++        self.dirty = true;
++        let pruned = if fifo.entries.is_empty()
++            && fifo.group.is_none()
++            && fifo.in_flight.is_empty()
++        {
++            Some(self.fifos.swap_remove(index).queue)
++        } else {
++            None
++        };
++        (true, pruned)
++    }
++
+     /// Hands `cb` to the submit thread: at its place where it was enqueued, else at its queue's
+     /// end. With `error` (it ended while enqueued, and its place went), at its queue's end, to
+     /// retire with that error behind the work held or in flight before it.
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index be3a1e3..7e1f1e9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5917,6 +5917,7 @@ method	metal2vulkan-runtime::CommandBuffer::compute_command_encoder	pub fn compu
+ method	metal2vulkan-runtime::CommandBuffer::cpu_prof_snapshot	pub fn cpu_prof_snapshot(&self) -> Option<[u64; 24]>
+ method	metal2vulkan-runtime::CommandBuffer::encode_signal_event	pub fn encode_signal_event(&self, event: &Event, value: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::encode_wait_for_event	pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error>
++method	metal2vulkan-runtime::CommandBuffer::discard_uncommitted	pub fn discard_uncommitted(&self)
+ method	metal2vulkan-runtime::CommandBuffer::enqueue	pub fn enqueue(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::error	pub fn error(&self) -> Option<CommandBufferError>
+ method	metal2vulkan-runtime::CommandBuffer::gpu_end_time	pub fn gpu_end_time(&self) -> u64
+@@ -6047,6 +6048,7 @@ method	metal2vulkan-runtime::DeviceExtension::name	pub fn name(&self) -> &CStr
+ method	metal2vulkan-runtime::DeviceExtension::new	pub fn new(name: &CStr) -> DeviceExtension
+ method	metal2vulkan-runtime::DeviceExtension::with_features	pub fn with_features<T>(name: &CStr, wanted: T, needs: fn(&T) -> bool) -> DeviceExtension where T: vk::ExtendsPhysicalDeviceFeatures2 + vk::ExtendsDeviceCreateInfo + Copy + Default + Send + Sync + 'static,
+ method	metal2vulkan-runtime::Error::basis	pub fn basis(&self) -> Option<RefusalBasis>
++method	metal2vulkan-runtime::Event::advance_floor	pub fn advance_floor(&self, value: u64)
+ method	metal2vulkan-runtime::Event::device	pub fn device(&self) -> &Device
+ method	metal2vulkan-runtime::FunctionDescriptor::needs_specialization	pub fn needs_specialization(&self, budget: &Budget, entries: &StageEntries) -> Result<bool, Error>
+ method	metal2vulkan-runtime::FunctionDescriptor::new	pub fn new(function: Function) -> FunctionDescriptor

@@ -4411,16 +4411,50 @@ static inline bool feDedupEnabled() {
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+ if(stride!=MTLAttributeStrideStatic) {
+  [self.commandBuffer refuse:[NSString stringWithFormat:@"dynamic vertex attribute stride %lu unsupported",(unsigned long)stride]];
+  return;
+ }
+ [self buffer:b offset:o index:i stage:1];
+}
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
 - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:1];}
+- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+ if(stride!=MTLAttributeStrideStatic) {
+  [self.commandBuffer refuse:[NSString stringWithFormat:@"dynamic vertex attribute stride %lu unsupported",(unsigned long)stride]];
+  return;
+ }
+ [self offset:o index:i stage:1];
+}
 - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:2];}
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:1];
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o attributeStrides:(const NSUInteger [])strides withRange:(NSRange)r {
+ if(r.length && (!b || !o)){[self.commandBuffer refuse:@"nil vertex buffer/offset array"];return;}
+ for(NSUInteger k=0;k<r.length;k++) {
+  const NSUInteger stride=strides?strides[k]:MTLAttributeStrideStatic;
+  [self setVertexBuffer:b[k] offset:o[k] attributeStride:stride atIndex:r.location+k];
+ }
 }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:2];
 }
 - (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:1];}
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+ if(stride!=MTLAttributeStrideStatic) {
+  [self.commandBuffer refuse:[NSString stringWithFormat:@"dynamic vertex attribute stride %lu unsupported",(unsigned long)stride]];
+  return;
+ }
+ [self bytes:p length:n index:i stage:1];
+}
+- (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
+ if(count!=1){[self.commandBuffer refuse:[NSString stringWithFormat:@"vertex amplification count %lu unsupported",(unsigned long)count]];return;}
+ if(viewMappings && (viewMappings[0].viewportArrayIndexOffset || viewMappings[0].renderTargetArrayIndexOffset)) {
+  [self.commandBuffer refuse:@"non-zero vertex amplification view mapping offset unsupported"];
+ }
+}
 - (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:2];}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:1];}
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
@@ -5237,14 +5271,14 @@ static void initOnce() {
 }
 } // namespace m47_pool
 
-struct SignaledSharedEvent {
- NBSharedEvent *event;
+struct SignaledEvent {
+ NBEvent *event;
  uint64_t value;
 };
 @implementation NBCommandBuffer {
  std::vector<IOSurfaceRef> _countedSurfaces;
  std::vector<IOSurfaceRef> _writtenSurfaces;
- std::vector<SignaledSharedEvent> _signaledSharedEvents;
+ std::vector<SignaledEvent> _signaledEvents;
  m47_sync::OwnMemo _ownMemo;
  CpuProfFront _cpuProf;
 }
@@ -5749,19 +5783,20 @@ static char kUserDictionaryKey;
 - (void)enqueue {
  if(self.committed){[self refuse:@"enqueue after commit"];return;}
  encodeDrain();
+ if(self.encodeFailure)return;
  if(!nmb_command_buffer_enqueue(_handle))[self refuse:[@"enqueue: " stringByAppendingString:lastError()]];
 }
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
  if(self.committed){[self refuse:@"event encoded after commit"];return;}
- NBSharedEvent *shared=(signal && [(id)event isKindOfClass:[NBSharedEvent class]])?(NBSharedEvent *)event:nil;
- ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
+ NBEvent *nbEvent=(NBEvent *)event;
+ ENCODE(NmbEvent *handle=nbEvent.handle;
         const bool ok=signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value);
         if(!ok)
          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
-        else if(shared && handle) {
+        else if(signal && handle) {
          std::lock_guard<std::mutex> lock(self->_callbackLock);
-         self->_signaledSharedEvents.push_back({shared, value});
+         self->_signaledEvents.push_back({nbEvent, value});
         });
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
@@ -5828,14 +5863,17 @@ static char kUserDictionaryKey;
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
  // caller keeps the command buffer object. Every later answer of it is the frontend's (failedLocally).
  if(self.failedLocally) {
-  std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
-  NmbCommandBuffer *handle=_handle;_handle=nullptr;
+  NmbCommandBuffer *handle=nullptr;
+  {
+   std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
+   handle=_handle;_handle=nullptr;
+  }
   nmb_command_buffer_release(handle);
  }
  NSArray *scheduledHandlers=nil;
  bool leaveScheduling=false;
  NSArray *completedHandlers;
- std::vector<SignaledSharedEvent> signaledSharedEvents;
+ std::vector<SignaledEvent> signaledEvents;
  {
   std::lock_guard<std::mutex> lock(_callbackLock);
   // Metal guarantees scheduled handlers run (ordered before completed handlers) even when a command buffer
@@ -5847,21 +5885,21 @@ static char kUserDictionaryKey;
   }
   _completionDelivered=YES;
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
-  signaledSharedEvents.swap(_signaledSharedEvents);
+  signaledEvents.swap(_signaledEvents);
  }
  if(leaveScheduling){
   for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
   dispatch_group_leave(self->_schedulingHandlers);
  }
  // A locally refused command buffer never reaches the runtime's submit/Vulkan timeline semaphore,
- // so advance any valid MTLSharedEvent signal encoded on it monotonically on the host (after
- // scheduled handlers, before completed handlers) so waiters on notifyListener:atValue:block: or
- // waitUntilSignaledValue: (e.g. ANGLE EGL_ClientWaitSyncKHR) do not deadlock indefinitely.
+ // so advance any valid MTLEvent or MTLSharedEvent signal encoded on it monotonically on the host
+ // (after scheduled handlers, before completed handlers) so waiters on encodeWaitForEvent:,
+ // notifyListener:atValue:block:, or waitUntilSignaledValue: do not deadlock indefinitely.
  if(self.failedLocally) {
-  for(const SignaledSharedEvent &s : signaledSharedEvents)
-   [s.event setSignaledValue:s.value];
+  for(const SignaledEvent &s : signaledEvents)
+   nmb_event_advance_floor(s.event.handle, s.value);
  }
- signaledSharedEvents.clear();
+ signaledEvents.clear();
  if(!watched.empty()) {
   // A command buffer refused before its commit never hashed its sources.
   for(const WatchedSource &source:watched)
@@ -5982,6 +6020,9 @@ static char kUserDictionaryKey;
  }
  self.failedLocally=YES;gCommitFailures++;
  self.submitted=YES;
+ // Synchronously remove any pre-failure enqueued FIFO placeholder BEFORE dispatching finish
+ // (which frees _handle), so subsequent command buffers on the same queue never wedge.
+ nmb_command_buffer_discard(_handle);
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
 }
 - (void)fireEarly {
@@ -6308,6 +6349,9 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
   p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+ }
+ if(d.maxVertexAmplificationCount!=1) {
+  if(error)*error=nbError(@"vertex amplification count != 1 unsupported");return false;
  }
  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
  p->topology=d.inputPrimitiveTopology;p->rasterization=d.rasterizationEnabled;

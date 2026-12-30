@@ -2079,7 +2079,12 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
                 inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
                                                                                     a.offset as u32, a.buffer as u32));
                 if let Some(l) = d.layouts.get(a.buffer as usize) {
-                    let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
+                    let stride = if l.stride == u64::MAX {
+                        None
+                    } else {
+                        Some(u32::try_from(l.stride).map_err(|_| "vertex stride".to_string())?)
+                    };
+                    let mut layout = VertexBufferLayoutDescriptor::new(stride);
                     layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
                     layout.step_rate = l.step_rate as u32;
                     inputs.layouts.insert(a.buffer as u32, layout);
@@ -2591,6 +2596,12 @@ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbComman
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuffer) {
+    if !command_buffer.is_null() {
+        guard((), || {
+            get(command_buffer)?.0.discard_uncommitted();
+            Ok(())
+        });
+    }
     release(command_buffer)
 }
 
@@ -2672,6 +2683,16 @@ pub extern "C" fn nmb_command_buffer_enqueue(command_buffer: *mut NmbCommandBuff
         get(command_buffer)?.0.enqueue().map_err(e("enqueue"))?;
         Ok(true)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_discard(command_buffer: *mut NmbCommandBuffer) {
+    if !command_buffer.is_null() {
+        let _ = guard((), || {
+            get(command_buffer)?.0.discard_uncommitted();
+            Ok(())
+        });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2828,6 +2849,14 @@ pub extern "C" fn nmb_shared_event_value(event: *const NmbEvent) -> u64 {
 pub extern "C" fn nmb_shared_event_set_value(event: *mut NmbEvent, value: u64) -> bool {
     guard(false, || {
         shared(event)?.set_signaled_value(value);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_event_advance_floor(event: *mut NmbEvent, value: u64) -> bool {
+    guard(false, || {
+        get(event)?.as_ref().advance_floor(value);
         Ok(true)
     })
 }

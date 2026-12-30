@@ -399,6 +399,7 @@ bool nmb_command_buffer_on_completed(NmbCommandBuffer *, void (*handler)(void *c
 bool nmb_command_buffer_on_scheduled(NmbCommandBuffer *, void (*handler)(void *context), void *context);
 bool nmb_command_buffer_commit(NmbCommandBuffer *);
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *);
+void nmb_command_buffer_discard(NmbCommandBuffer *);
 // Native display fence snapshots must follow the final driver submission, not queue staging.
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *);
 /* Wait for scheduling and scheduled handlers only; false on a refused wait. */
@@ -418,6 +419,7 @@ NmbEvent *nmb_event_new(NmbDevice *, bool shared);
 void nmb_event_release(NmbEvent *);
 uint64_t nmb_shared_event_value(const NmbEvent *);
 bool nmb_shared_event_set_value(NmbEvent *, uint64_t value);
+bool nmb_event_advance_floor(NmbEvent *, uint64_t value);
 /* true once the value is reached within timeout_ms */
 bool nmb_shared_event_wait(NmbEvent *, uint64_t value, uint64_t timeout_ms);
 /* handler(context, value) runs once on the bridge's listener thread when the value is reached (at once if it already is). */

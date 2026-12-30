@@ -111,6 +111,7 @@ size_t nmb_allocation_sites(uint64_t *, size_t) { return 0; }
 uint64_t nmb_purge_age_ms(void) { return 5000; }
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
+void nmb_command_buffer_discard(NmbCommandBuffer *) {}
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { return true; }
 bool nmb_command_buffer_manifest_incomplete(const NmbCommandBuffer *) { return false; }
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { return 0; }
@@ -328,6 +329,7 @@ NmbEvent *nmb_event_new(NmbDevice *, bool shared) { return nullptr; }
 void nmb_event_release(NmbEvent *) {}
 uint64_t nmb_shared_event_value(const NmbEvent *) { return 0; }
 bool nmb_shared_event_set_value(NmbEvent *, uint64_t value) { return true; }
+bool nmb_event_advance_floor(NmbEvent *, uint64_t value) { (void)value; return true; }
 bool nmb_shared_event_wait(NmbEvent *, uint64_t value, uint64_t timeout_ms) { return true; }
 bool nmb_shared_event_notify(NmbEvent *, uint64_t value, void (*handler)(void *context, uint64_t value), void *context) { return true; }
 bool nmb_command_buffer_signal_event(NmbCommandBuffer *, NmbEvent *, uint64_t value) { return true; }

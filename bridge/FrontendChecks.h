@@ -424,6 +424,21 @@ static void run(id<MTLDevice> device, id<MTLLibrary> library, id<MTLLibrary> fcL
                     if (finish(cb, "placement fill"))
                         CHECK(((const uint8_t *)first.contents)[4095] == 0x11 && ((const uint8_t *)second.contents)[0] == 0x22, "placed buffers overlap");
                 }
+                // A texture placed in the same shared heap: it is made, names its place, and holds the bytes the host writes into it.
+                MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:2 height:16 mipmapped:NO];
+                sd.usage = MTLTextureUsageShaderRead;
+                sd.storageMode = MTLStorageModeShared;
+                const MTLSizeAndAlign need = [device heapTextureSizeAndAlignWithDescriptor:sd];
+                const NSUInteger at = need.align ? (8192 + need.align - 1) / need.align * need.align : 8192;
+                id<MTLTexture> table = [placed newTextureWithDescriptor:sd offset:at];
+                CHECK(table && table.heap == placed && table.heapOffset == at, "a texture placed in a shared heap");
+                if (table) {
+                    float wrote[2 * 16 * 4], read[2 * 16 * 4] = {};
+                    for (int i = 0; i < 2 * 16 * 4; ++i) wrote[i] = 0.25f + i;
+                    [table replaceRegion:MTLRegionMake2D(0, 0, 2, 16) mipmapLevel:0 withBytes:wrote bytesPerRow:32];
+                    [table getBytes:read bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 2, 16) mipmapLevel:0];
+                    CHECK(!memcmp(wrote, read, sizeof(wrote)), "contents of a texture placed in a shared heap");
+                }
             }
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
             td.usage = MTLTextureUsageRenderTarget;

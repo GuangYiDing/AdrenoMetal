@@ -172,6 +172,7 @@ size_t nmb_allocation_sites(uint64_t *, size_t) { return 0; }
 uint64_t nmb_purge_age_ms(void) { return 5000; }
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
+void nmb_command_buffer_discard(NmbCommandBuffer *) {}
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { gWaitScheduledCalls.fetch_add(1); return true; }
 bool nmb_command_buffer_manifest_incomplete(const NmbCommandBuffer *) { return gManifestIncomplete.load(); }
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return gWaitResult.load(); }
@@ -301,6 +302,8 @@ bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action) {
 NmbEvent *nmb_event_new(NmbDevice *, bool shared) { (void)shared; return new NmbEvent(); }
 void nmb_event_release(NmbEvent *e) { delete e; }
 uint64_t nmb_shared_event_value(const NmbEvent *e) { return e ? e->val.load() : 0; }
+bool nmb_shared_event_set_value(NmbEvent *e, uint64_t v);
+bool nmb_event_advance_floor(NmbEvent *e, uint64_t v) { return nmb_shared_event_set_value(e, v); }
 bool nmb_shared_event_set_value(NmbEvent *e, uint64_t v) {
     if (!e) return true;
     std::vector<NmbEvent::PendingListener> fire;

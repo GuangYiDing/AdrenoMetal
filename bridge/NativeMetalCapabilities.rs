@@ -116,6 +116,15 @@ pub fn linear_texture_alignment(device: &Device, format: PixelFormat) -> Result<
     Ok(clamp_linear_alignment(raw, cfg!(target_os = "ios")))
 }
 
+/// `maxThreadgroupMemoryLength`: device's `maxComputeSharedMemorySize` rounded down to 16 B,
+/// capped at Metal's 32 KiB. Unlike `device.max_threadgroup_memory_length()`, does not subtract
+/// the 4-byte `VOTE_BYTES` (which turns 32,768 into 32,752 and causes CoreRE's
+/// `BoundingBoxCalculation` `((max - static) & ~0xFF) >> 5` to pick 1,016 threads instead of
+/// 1,024, missing Wave64 `Cluster32` and overflowing 32 KiB via `Module::Emulated`).
+pub(crate) fn clamp_max_threadgroup_memory(max_shared_memory: u32) -> u64 {
+    (max_shared_memory & !15).min(32768) as u64
+}
+
 pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String> {
     if let Some(value) = fixed_answer(selector) {
         return Ok(value);
@@ -130,7 +139,7 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String> 
         "gpuCoreCount" => 1,
         "maxVertexAmplificationCount" => 1,
         "maxThreadgroupMemoryLength" | "maxComputeThreadgroupMemory" => {
-            device.max_threadgroup_memory_length() as u64
+            clamp_max_threadgroup_memory(l.max_compute_shared_memory_size)
         }
         "argumentBuffersSupport" => device.argument_buffers_support().as_raw() as u64,
         "readWriteTextureSupport" => device.read_write_texture_support().as_raw() as u64,
@@ -327,5 +336,18 @@ mod tests {
         let display_bpr: u64 = 1216 * 4; // 4864
         assert_ne!(display_bpr % 512, 0);
         assert_eq!(display_bpr % clamp_linear_alignment(512, true), 0);
+    }
+
+    #[test]
+    fn max_threadgroup_memory_preserves_32k_for_wave64_alignment() {
+        assert_eq!(clamp_max_threadgroup_memory(32768), 32768);
+        assert_eq!(clamp_max_threadgroup_memory(65536), 32768);
+        assert_eq!(clamp_max_threadgroup_memory(32764), 32752);
+        assert_eq!(clamp_max_threadgroup_memory(16384), 16384);
+        assert_eq!(clamp_max_threadgroup_memory(0), 0);
+        // CoreRE BoundingBoxCalculation::init: ((max - 0) & ~0xFF) >> 5 must be multiple of 64.
+        let core_re_tg = (clamp_max_threadgroup_memory(32768) & !0xFF) >> 5;
+        assert_eq!(core_re_tg, 1024);
+        assert_eq!(core_re_tg % 64, 0);
     }
 }

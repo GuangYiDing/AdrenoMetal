@@ -52,6 +52,7 @@ static std::vector<uint64_t> gComputeDispatchTypes;
 static std::vector<uint64_t> gQueueMaxCounts;
 static std::atomic<uint32_t> gQueueDefaultCount{0};
 static std::atomic<uint32_t> gFenceUpdates{0}, gFenceWaits{0}, gMissingSelectors{0};
+static std::atomic<uint32_t> gEnqueueCalls{0}, gDiscardCalls{0}, gEventFloorCalls{0};
 
 static std::atomic<uint32_t> gBlitCopies{0};
 static std::atomic<uint32_t> gWaitCalls{0};
@@ -123,7 +124,8 @@ void nmb_command_buffer_set_obs5_context(const NmbCommandBuffer *, uint32_t, uin
 size_t nmb_allocation_sites(uint64_t *, size_t) { return 0; }
 uint64_t nmb_purge_age_ms(void) { return 5000; }
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
-bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
+bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { gEnqueueCalls.fetch_add(1); return true; }
+void nmb_command_buffer_discard(NmbCommandBuffer *) { gDiscardCalls.fetch_add(1); }
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { gWaitScheduledCalls.fetch_add(1); return true; }
 bool nmb_command_buffer_manifest_incomplete(const NmbCommandBuffer *) { return false; }
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return 0; }
@@ -254,6 +256,18 @@ NmbEvent *nmb_event_new(NmbDevice *, bool shared) { (void)shared; return new Nmb
 void nmb_event_release(NmbEvent *e) { delete e; }
 uint64_t nmb_shared_event_value(const NmbEvent *e) { return e ? e->val.load() : 0; }
 bool nmb_shared_event_set_value(NmbEvent *e, uint64_t v) { if (e) e->val.store(v); return true; }
+bool nmb_event_advance_floor(NmbEvent *e, uint64_t v) { gEventFloorCalls.fetch_add(1); if (e) { uint64_t cur = e->val.load(); while (v > cur && !e->val.compare_exchange_weak(cur, v)) {} } return true; }
+NmbDevice *nmb_device_open_with_worker_start(const char *l, const char *c, void (*)(void)) { return nmb_device_open(l, c); }
+NmbArgumentLayout *nmb_argument_layout(const NmbFunction *, uint64_t) { return nullptr; }
+NmbArgumentLayout *nmb_argument_layout_from_descriptors(const struct NmbArgumentDescriptor *, size_t) { return nullptr; }
+NmbArgumentLayout *nmb_argument_child(const NmbArgumentLayout *, uint64_t) { return nullptr; }
+void nmb_argument_release(NmbArgumentLayout *) {}
+uint64_t nmb_argument_length(const NmbArgumentLayout *) { return 0; }
+uint64_t nmb_argument_alignment(const NmbArgumentLayout *) { return 1; }
+uint64_t nmb_argument_offset(const NmbArgumentLayout *, uint64_t, uint32_t) { return UINT64_MAX; }
+uint64_t nmb_texture_argument_id(const NmbTexture *) { return 0; }
+uint64_t nmb_sampler_argument_id(const NmbSampler *) { return 0; }
+NmbReflection *nmb_library_reflection(const NmbLibrary *, const char *) { return nullptr; }
 bool nmb_shared_event_wait(NmbEvent *, uint64_t, uint64_t) { return true; }
 bool nmb_shared_event_notify(NmbEvent *, uint64_t, void (*)(void *, uint64_t), void *) { return true; }
 
@@ -600,8 +614,84 @@ int main() {
         [cbBad2 waitUntilCompleted];
         CHECK(cbBad2.status == MTLCommandBufferStatusError, "nil vertex textures / foreign indirect buffer refused");
 
+        // iOS Simulator / iPhone Duo Metal 3 attributeStride + vertexAmplification + discard + plain MTLEvent floor
+        id<MTLCommandBuffer> cbStrideOk = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> rStrideOk = [cbStrideOk renderCommandEncoderWithDescriptor:rpd];
+        [rStrideOk setVertexBuffer:buf offset:0 attributeStride:MTLAttributeStrideStatic atIndex:0];
+        [rStrideOk setVertexBufferOffset:16 attributeStride:MTLAttributeStrideStatic atIndex:0];
+        const id<MTLBuffer> __unsafe_unretained vbufs[1] = { buf };
+        const NSUInteger voffs[1] = { 0 };
+        const NSUInteger vstrides[1] = { MTLAttributeStrideStatic };
+        [rStrideOk setVertexBuffers:vbufs offsets:voffs attributeStrides:vstrides withRange:NSMakeRange(1, 1)];
+        uint32_t vdata = 0x12345678u;
+        [rStrideOk setVertexBytes:&vdata length:sizeof(vdata) attributeStride:MTLAttributeStrideStatic atIndex:2];
+        MTLVertexAmplificationViewMapping vmZero = { 0, 0 };
+        [rStrideOk setVertexAmplificationCount:1 viewMappings:&vmZero];
+        [rStrideOk endEncoding];
+        [cbStrideOk commit];
+        [cbStrideOk waitUntilCompleted];
+        CHECK(cbStrideOk.status == MTLCommandBufferStatusCompleted, "static attributeStride and amplification count 1 succeed");
+
+        // Non-static dynamic attributeStride must refuse (supportsDynamicAttributeStride == 0)
+        id<MTLCommandBuffer> cbStrideBad = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> rStrideBad = [cbStrideBad renderCommandEncoderWithDescriptor:rpd];
+        [rStrideBad setVertexBuffer:buf offset:0 attributeStride:32 atIndex:0];
+        [rStrideBad endEncoding];
+        [cbStrideBad commit];
+        [cbStrideBad waitUntilCompleted];
+        CHECK(cbStrideBad.status == MTLCommandBufferStatusError, "non-static dynamic attributeStride refused");
+
+        // Vertex amplification count != 1 (0 and 2) or non-zero viewMapping must refuse
+        for (NSUInteger badAmp : { (NSUInteger)0, (NSUInteger)2 }) {
+            id<MTLCommandBuffer> cbAmpBad = [q1 commandBuffer];
+            id<MTLRenderCommandEncoder> rAmpBad = [cbAmpBad renderCommandEncoderWithDescriptor:rpd];
+            [rAmpBad setVertexAmplificationCount:badAmp viewMappings:nullptr];
+            [rAmpBad endEncoding];
+            [cbAmpBad commit];
+            [cbAmpBad waitUntilCompleted];
+            CHECK(cbAmpBad.status == MTLCommandBufferStatusError, "vertex amplification count != 1 refused");
+        }
+        id<MTLCommandBuffer> cbVmBad = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> rVmBad = [cbVmBad renderCommandEncoderWithDescriptor:rpd];
+        MTLVertexAmplificationViewMapping vmNonZero = { 1, 0 };
+        [rVmBad setVertexAmplificationCount:1 viewMappings:&vmNonZero];
+        [rVmBad endEncoding];
+        [cbVmBad commit];
+        [cbVmBad waitUntilCompleted];
+        CHECK(cbVmBad.status == MTLCommandBufferStatusError, "non-zero vertex amplification view mapping refused");
+
+        // Enqueued CB that later fails locally must synchronously discard its FIFO placeholder
+        // and advance plain MTLEvent floor on completion
+        const uint32_t discBefore = gDiscardCalls.load();
+        const uint32_t floorBefore = gEventFloorCalls.load();
+        id<MTLEvent> plainEv = [dev newEvent];
+        CHECK(plainEv != nil, "plain MTLEvent created");
+        id<MTLCommandBuffer> cbEnqFail = [q1 commandBuffer];
+        [cbEnqFail enqueue];
+        [cbEnqFail encodeSignalEvent:plainEv value:7];
+        id<MTLRenderCommandEncoder> rEnqFail = [cbEnqFail renderCommandEncoderWithDescriptor:rpd];
+        [rEnqFail setVertexBytes:&vdata length:sizeof(vdata) attributeStride:64 atIndex:0];
+        [rEnqFail endEncoding];
+        [cbEnqFail commit];
+        [cbEnqFail waitUntilCompleted];
+        CHECK(cbEnqFail.status == MTLCommandBufferStatusError, "enqueued locally-refused CB finishes with error");
+        CHECK(gDiscardCalls.load() > discBefore, "enqueued locally-refused CB discarded FIFO placeholder");
+        CHECK(gEventFloorCalls.load() > floorBefore, "locally-refused CB advanced plain MTLEvent floor");
+
+        // Enqueue called AFTER encodeFailure must be skipped (no runtime enqueue call)
+        id<MTLCommandBuffer> cbFailBeforeEnq = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> rFailFirst = [cbFailBeforeEnq renderCommandEncoderWithDescriptor:rpd];
+        [rFailFirst setVertexBufferOffset:0 attributeStride:16 atIndex:0];
+        [rFailFirst endEncoding];
+        const uint32_t enqBefore = gEnqueueCalls.load();
+        [cbFailBeforeEnq enqueue];
+        CHECK(gEnqueueCalls.load() == enqBefore, "enqueue skipped after prior encodeFailure");
+        [cbFailBeforeEnq commit];
+        [cbFailBeforeEnq waitUntilCompleted];
+        CHECK(cbFailBeforeEnq.status == MTLCommandBufferStatusError, "failed-before-enqueue CB ends in error");
+
         CHECK(gMissingSelectors.load() == 0, "ZERO missing selector callbacks across all Dawn Metal selectors!");
-        std::printf("PASS: dawn_metal_selectors_host (blit options 6/6, fences, pass/queue descriptors, vertex textures, textureBarrier, indirect draws, refusals, missing=0)\n");
+        std::printf("PASS: dawn_metal_selectors_host (blit options 6/6, fences, pass/queue descriptors, vertex textures, textureBarrier, indirect draws, attributeStride/amplification/discard/event-floor, refusals, missing=0)\n");
     }
     return 0;
 }

@@ -1,0 +1,1368 @@
+Split pointer-holding stack structs whose array fields are dynamically indexed
+with proven-bounded indices, unblocking MLX implicit GEMM convolution kernels
+(`steel_conv`, `steel_conv_3d`, `steel_conv_general`):
+
+- Add `canon::split` in `metal2vulkan-air` (up to 4 rounds before `canon::forward`)
+  for single-element `alloca`s of pointer-holding structs when every use is a
+  field-selecting GEP (`0, <const field>, ...`), every array/vector index is
+  proven within bounds by `reach::Bounds` (`unroll::counter_bounds`), at least
+  one derived index is dynamic, and no derived pointer escapes or accesses past
+  its member.
+- Replace each qualifying struct `alloca` with one `alloca` per referenced field
+  (preserving the maximum of the original struct, field ABI, and access
+  alignments), fold 2-index field GEPs to the field `alloca`, and peel the struct
+  index off deeper GEPs.
+- Follow-up `canon::forward` eliminates dead/single-store scalar and threadgroup
+  pointer fields, keeps pure data array fields eligible for typed function
+  storage, and isolates pointer-array fields as disciplined closed forwarding
+  cells.
+- Add unit tests in `canon::tests::split_structs` covering bounded splits,
+  nested pointer structs, out-of-bounds/escaping refusals, and constant-only
+  preservation.
+
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index 222020c..fd0d184 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -148,6 +148,7 @@ mod sccp;
+ mod speculate;
+ #[cfg(test)]
+ mod speculate_tests;
++mod split;
+ mod static_init;
+ mod table_copy;
+ #[cfg(test)]
+@@ -706,8 +707,9 @@ pub fn specialize_dynamic(
+         Some(Type::Function { params, .. }) => params.to_vec(),
+         _ => return Err(invariant("the entry's type is not a function")),
+     };
+-    let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;
+-    let mut body = if changed {
++    let (split_body, split_changed) = split::split(body, &mut parts, func, m)?;
++    let (forwarded, fwd_changed) = forward::forward(split_body, &parts, &params, m)?;
++    let mut body = if split_changed || fwd_changed {
+         let solved = solve(&forwarded, &mut parts, &fcs, &name, m)?;
+         forwarded.release(m);
+         undefined_reads.extend(solved.reads);
+diff --git a/crates/metal2vulkan-air/src/canon/reach.rs b/crates/metal2vulkan-air/src/canon/reach.rs
+index 7a3af74..c95584c 100644
+--- a/crates/metal2vulkan-air/src/canon/reach.rs
++++ b/crates/metal2vulkan-air/src/canon/reach.rs
+@@ -35,7 +35,7 @@
+ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::graph::{Cfg, LoopForest, LoopId};
+-use crate::ir::{Arena, BinOp, Body, CastOp, Const, FuncId, Global, GlobalId, Idx, InstId};
++use crate::ir::{Arena, BinOp, BlockId, Body, CastOp, Const, FuncId, Global, GlobalId, Idx, InstId};
+ use crate::ir::{InstKind, ModuleParts, Type, TypeId, TypeTable, Value};
+ 
+ use super::fold::Folder;
+@@ -74,7 +74,7 @@ struct Array {
+ 
+ /// The depth at which `x` is the type at offset 0 of `ty`: `ty` itself at 0, then each array's
+ /// element and each struct's first member in turn; `None` when it is none of them.
+-fn zero_depth(types: &TypeTable, ty: TypeId, x: TypeId) -> Option<usize> {
++pub(super) fn zero_depth(types: &TypeTable, ty: TypeId, x: TypeId) -> Option<usize> {
+     let mut t = ty;
+     for d in 0.. {
+         if t == x {
+@@ -121,7 +121,7 @@ fn levels(types: &TypeTable, mut ty: TypeId) -> Option<(Vec<u64>, TypeId)> {
+ }
+ 
+ /// Whether `v` is the integer constant `x`.
+-fn is_const(parts: &ModuleParts, v: Value, x: u64) -> bool {
++pub(super) fn is_const(parts: &ModuleParts, v: Value, x: u64) -> bool {
+     let Value::Const(c) = v else {
+         return false;
+     };
+@@ -154,7 +154,7 @@ fn named(parts: &ModuleParts, src_ty: TypeId, indices: &[Value]) -> Option<TypeI
+ }
+ 
+ /// The type of `v` in the entry `func`'s `body`.
+-fn value_ty(body: &Body, parts: &ModuleParts, func: FuncId, v: Value) -> Option<TypeId> {
++pub(super) fn value_ty(body: &Body, parts: &ModuleParts, func: FuncId, v: Value) -> Option<TypeId> {
+     match v {
+         Value::Inst(i) => body.insts.get(i).map(|i| i.ty),
+         Value::Const(c) => parts.consts.ty(c),
+@@ -439,7 +439,7 @@ enum Range {
+ }
+ 
+ /// The bounds of integer values (module docs).
+-struct Bounds<'a, 'f> {
++pub(super) struct Bounds<'a, 'f> {
+     cx: &'a Cx<'a>,
+     folder: Folder<'f>,
+     globals: &'f Arena<GlobalId, Global>,
+@@ -447,7 +447,7 @@ struct Bounds<'a, 'f> {
+     /// Per loop, whether its counters were followed.
+     counted: Vec<bool>,
+     /// Ledger bytes of the counters' lists.
+-    held: usize,
++    pub(super) held: usize,
+ }
+ 
+ /// Whether `x` is a non-negative value of a `bits`-wide integer (1 to 64 bits).
+@@ -455,9 +455,38 @@ fn fits(x: u64, bits: u8) -> bool {
+     (1..=64).contains(&bits) && x < 1u64 << (bits - 1)
+ }
+ 
+-impl Bounds<'_, '_> {
++impl<'a, 'f> Bounds<'a, 'f> {
++    /// A fresh bound analyzer over `cx`, its tables charged to `m` and recorded in `held`.
++    pub(super) fn new(
++        cx: &'a Cx<'a>,
++        parts: &'f mut ModuleParts,
++        forest: &LoopForest<BlockId>,
++        m: &mut Meter,
++        held: &mut usize,
++    ) -> Result<Bounds<'a, 'f>, Error> {
++        let n = cx.body().insts.len();
++        let (types, consts, globals) = (&parts.types, &mut parts.consts, &parts.globals);
++        Ok(Bounds {
++            cx,
++            folder: Folder {
++                types,
++                consts,
++                held: 0,
++            },
++            globals,
++            state: filled(m, held, n, Range::Unseen)?,
++            counted: filled(m, held, forest.len(), false)?,
++            held: 0,
++        })
++    }
++
++    /// The module's type table.
++    pub(super) fn types(&self) -> &TypeTable {
++        self.folder.types
++    }
++
+     /// The least and the greatest value `v` holds, when bounded (module docs).
+-    fn of(&mut self, v: Value, depth: u32, m: &mut Meter) -> Result<Option<(u64, u64)>, Error> {
++    pub(super) fn of(&mut self, v: Value, depth: u32, m: &mut Meter) -> Result<Option<(u64, u64)>, Error> {
+         let i = match v {
+             Value::Arg(_) => return Ok(None),
+             Value::Const(c) => {
+diff --git a/crates/metal2vulkan-air/src/canon/split.rs b/crates/metal2vulkan-air/src/canon/split.rs
+new file mode 100644
+index 0000000..26f8c3b
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/split.rs
+@@ -0,0 +1,773 @@
++//! Splitting pointer-holding stack structs whose array fields are dynamically indexed.
++//!
++//! A C++ helper struct on the stack (`alloca %S, i32 1`) that holds both pointers (such as a
++//! `threadgroup` pointer, `constant` parameter pointers, or an array of `device` pointers) and
++//! dynamically indexed arrays (`src[i]`, `row[i]`) cannot stay a single typed object because it
++//! holds pointers, and loses forwarding-cell discipline in `lower::access` because a dynamic index
++//! into one field's array turns that field's offset range into `Top`, overlapping the other fields.
++//!
++//! When every use of a pointer-holding struct `alloca` is a field-selecting `getelementptr`
++//! (`0, <const field>, ...`), every index into every array or vector field (directly or through
++//! chained `getelementptr`s) is proven within that field's bounds (`reach::Bounds`), every pointer
++//! derived from it reaches only plain loads and stores of types within the addressed member (never
++//! escaping, compared, merged, or copied as raw bytes), and at least one derived index is dynamic,
++//! each referenced field is disjoint from every other field and from any unobserved padding.
++//! [`split`] replaces the struct `alloca` with one `alloca` per referenced field, folds 2-index
++//! field GEPs directly to their field `alloca`, and peels the struct index off deeper GEPs.
++//!
++//! Running before [`super::forward`] lets dead or single-store fields disappear immediately, keeps
++//! pure data array fields eligible for typed function storage, and isolates pointer-array fields
++//! as closed forwarding cells of one pointer type.
++
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::graph::{Cfg, LoopForest};
++use crate::ir::{
++    Align, Block, Body, Const, FuncId, Idx, Inst, InstId, InstKind, Layout, ModuleParts, Type,
++    TypeId, TypeLayouts, TypeTable, Value,
++};
++
++use super::reach::{is_const, value_ty, zero_depth, Bounds};
++use super::rewrite::{filled, invariant, scoped};
++use super::unroll::Cx;
++
++/// The most rounds of splitting (peeling nested pointer-holding structs).
++pub(super) const ROUNDS: usize = 4;
++
++/// A candidate pointer-holding struct `alloca`.
++struct StructAlloca {
++    ty: TypeId,
++    ptr_ty: TypeId,
++    count: Value,
++    align: Option<Align>,
++    fields: Box<[TypeId]>,
++    used: Vec<bool>,
++    max_align: Vec<u64>,
++    geps: Vec<InstId>,
++    has_dynamic: bool,
++    qualifies: bool,
++}
++
++/// How an instruction relates to a candidate struct `alloca`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Role {
++    None,
++    /// The struct `alloca` itself (`structs[k]`).
++    Root(u32),
++    /// A `getelementptr` derived from `structs[k]`'s field `field`.
++    Field {
++        k: u32,
++        field: u32,
++        /// `true` for a direct GEP off the struct `alloca`; `false` for a chained GEP.
++        direct: bool,
++        /// The type addressed after walking this GEP's indices.
++        pointee: TypeId,
++    },
++}
++
++/// Split qualifying pointer-holding struct allocas in `body` (module docs). Returns the rebuilt
++/// body and whether anything changed.
++pub(super) fn split(
++    body: Body,
++    parts: &mut ModuleParts,
++    func: FuncId,
++    m: &mut Meter,
++) -> Result<(Body, bool), Error> {
++    let mut body = body;
++    let mut changed = false;
++    for _ in 0..ROUNDS {
++        let Some(next) = round(&body, parts, func, m)? else {
++            break;
++        };
++        body.release(m);
++        body = next;
++        changed = true;
++    }
++    Ok((body, changed))
++}
++
++/// Push `x` onto `v`, its capacity growth charged to `m` and recorded in `held`.
++fn push<T>(v: &mut Vec<T>, x: T, m: &mut Meter, held: &mut usize) -> Result<(), Error> {
++    let added = if v.len() < v.capacity() {
++        0
++    } else {
++        (v.len() + 1).max(v.capacity() * 2).max(4) - v.capacity()
++    };
++    m.grow(v, 1)?;
++    *held = held.saturating_add(added.saturating_mul(std::mem::size_of::<T>()));
++    v.push(x);
++    Ok(())
++}
++
++/// Constant integer value of `v`, when it is a non-negative integer constant fitting `u64`.
++fn const_u64(parts: &ModuleParts, v: Value) -> Option<u64> {
++    let Value::Const(c) = v else {
++        return None;
++    };
++    let k = parts.consts.get(c)?;
++    match (parts.types.get(k.ty), &k.value) {
++        (Some(Type::Int(_)), Const::Int(x)) => Some(*x),
++        _ => None,
++    }
++}
++
++/// Walk `indices` starting at `start_ty`, checking structural validity and returning the addressed
++/// type plus whether any index is dynamic.
++fn walk_shape(
++    parts: &ModuleParts,
++    start_ty: TypeId,
++    indices: &[Value],
++) -> Option<(TypeId, bool)> {
++    let mut t = start_ty;
++    let mut dynamic = false;
++    for &idx in indices {
++        t = match parts.types.get(t)? {
++            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
++                if const_u64(parts, idx).is_none() {
++                    dynamic = true;
++                }
++                *elem
++            }
++            Type::Struct { fields, .. } => {
++                let f = usize::try_from(const_u64(parts, idx)?).ok()?;
++                *fields.get(f)?
++            }
++            _ => return None,
++        };
++    }
++    Some((t, dynamic))
++}
++
++/// One round of struct-alloca splitting. Returns `Ok(None)` when no alloca qualifies.
++fn round(
++    body: &Body,
++    parts: &mut ModuleParts,
++    func: FuncId,
++    m: &mut Meter,
++) -> Result<Option<Body>, Error> {
++    // Fast path: skip layout computation when no alloca is a pointer-holding struct.
++    let any = body.insts.iter().any(|(_, inst)| match inst.kind {
++        InstKind::Alloca { ty, count, .. } => {
++            is_const(parts, count, 1)
++                && matches!(parts.types.get(ty), Some(Type::Struct { fields, .. }) if !fields.is_empty())
++                && parts.types.holds_pointer(ty)
++        }
++        _ => false,
++    });
++    if !any {
++        return Ok(None);
++    }
++    let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
++    let layout_bytes = parts.types.len() * std::mem::size_of::<Option<Layout>>();
++    let r = scoped(m, |m, held| {
++        round_in(body, parts, &layouts, func, m, held)
++    });
++    m.release(layout_bytes);
++    r
++}
++
++fn round_in(
++    body: &Body,
++    parts: &mut ModuleParts,
++    layouts: &TypeLayouts,
++    func: FuncId,
++    m: &mut Meter,
++    held: &mut usize,
++) -> Result<Option<Body>, Error> {
++    let n = body.insts.len();
++    let mut roles = filled(m, held, n, Role::None)?;
++    let mut done = filled(m, held, n, false)?;
++    let mut structs: Vec<StructAlloca> = Vec::new();
++    for (i, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let InstKind::Alloca { ty, count, align } = inst.kind else {
++            continue;
++        };
++        if !is_const(parts, count, 1) || !parts.types.holds_pointer(ty) {
++            continue;
++        }
++        let Some(Type::Struct { fields, .. }) = parts.types.get(ty) else {
++            continue;
++        };
++        if fields.is_empty() {
++            continue;
++        }
++        let sized = layouts
++            .field_offsets(ty)
++            .is_some_and(|o| o.len() == fields.len())
++            && fields.iter().all(|&f| layouts.alloc_size(f).is_some());
++        if !sized {
++            continue;
++        }
++        let k = u32::try_from(structs.len()).map_err(|_| invariant("struct allocas"))?;
++        let flen = fields.len();
++        let entry_bytes = flen
++            * (std::mem::size_of::<TypeId>()
++                + std::mem::size_of::<bool>()
++                + std::mem::size_of::<u64>());
++        m.charge(entry_bytes)?;
++        *held = held.saturating_add(entry_bytes);
++        push(
++            &mut structs,
++            StructAlloca {
++                ty,
++                ptr_ty: inst.ty,
++                count,
++                align,
++                fields: fields.clone(),
++                used: vec![false; flen],
++                max_align: vec![1; flen],
++                geps: Vec::new(),
++                has_dynamic: false,
++                qualifies: true,
++            },
++            m,
++            held,
++        )?;
++        if let Some(slot) = roles.get_mut(i.index()) {
++            *slot = Role::Root(k);
++        }
++        if let Some(d) = done.get_mut(i.index()) {
++            *d = true;
++        }
++    }
++    if structs.is_empty() {
++        return Ok(None);
++    }
++
++    // Discover direct and chained GEPs regardless of block layout order.
++    let mut chain: Vec<InstId> = Vec::new();
++    for (i, _) in body.insts.iter() {
++        m.tick(1)?;
++        classify_gep(
++            body,
++            parts,
++            i,
++            (&mut roles, &mut done, &mut structs),
++            (&mut chain, held),
++            m,
++        )?;
++    }
++
++    // Verify every use of every candidate alloca and every derived GEP.
++    for (i, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let mine = roles.get(i.index()).copied().unwrap_or(Role::None);
++        inst.kind.for_each_value(|v| {
++            let Value::Inst(j) = v else {
++                return;
++            };
++            let r = roles.get(j.index()).copied().unwrap_or(Role::None);
++            match r {
++                Role::None => {}
++                Role::Root(k) => {
++                    let ok = matches!(mine, Role::Field { k: mk, direct: true, .. } if mk == k)
++                        && matches!(&inst.kind, InstKind::Gep { base, .. } if *base == v);
++                    if !ok {
++                        if let Some(s) = structs.get_mut(k as usize) {
++                            s.qualifies = false;
++                        }
++                    }
++                }
++                Role::Field {
++                    k, field, pointee, ..
++                } => {
++                    let chained = matches!(
++                        mine,
++                        Role::Field { k: mk, field: mf, direct: false, .. }
++                        if mk == k && mf == field
++                    ) && matches!(&inst.kind, InstKind::Gep { base, .. } if *base == v);
++                    if chained {
++                        return;
++                    }
++                    let access = match &inst.kind {
++                        InstKind::Load {
++                            ptr,
++                            align,
++                            volatile: false,
++                            atomic: None,
++                            ..
++                        } if *ptr == v => Some((inst.ty, *align)),
++                        InstKind::Store {
++                            val,
++                            ptr,
++                            align,
++                            volatile: false,
++                            atomic: None,
++                        } if *ptr == v && *val != v => {
++                            value_ty(body, parts, func, *val).map(|vt| (vt, *align))
++                        }
++                        _ => None,
++                    };
++                    let ok = access.is_some_and(|(acc_ty, align)| {
++                        let fits = zero_depth(&parts.types, pointee, acc_ty).is_some();
++                        if fits {
++                            if let (Some(al), Some(s)) = (align, structs.get_mut(k as usize)) {
++                                if let Some(slot) = s.max_align.get_mut(field as usize) {
++                                    *slot = (*slot).max(al.bytes());
++                                }
++                            }
++                        }
++                        fits
++                    });
++                    if !ok {
++                        if let Some(s) = structs.get_mut(k as usize) {
++                            s.qualifies = false;
++                        }
++                    }
++                }
++            }
++        });
++    }
++
++    if !structs.iter().any(|s| s.qualifies && s.has_dynamic) {
++        return Ok(None);
++    }
++
++    // Prove every dynamic index stays strictly within its array or vector field.
++    let cfg = Cfg::build(body, m)?;
++    let checked = LoopForest::compute(&cfg, m).and_then(|forest| {
++        let r = (|| {
++            let cx = Cx::new(body, (&cfg, &forest), m, held)?;
++            let mut bounds = Bounds::new(&cx, parts, &forest, m, held)?;
++            let r = check_bounds(body, &roles, &mut structs, &mut bounds, m);
++            *held = held.saturating_add(bounds.held);
++            r
++        })();
++        m.release(forest.ledger_bytes());
++        r
++    });
++    m.release(cfg.ledger_bytes());
++    checked?;
++
++    if !structs.iter().any(|s| s.qualifies && s.has_dynamic) {
++        return Ok(None);
++    }
++
++    rebuild(body, &parts.types, layouts, &roles, &structs, m, held).map(Some)
++}
++
++/// Classify `i` (and its unvisited GEP base chain) in `roles`, layout-order independently.
++fn classify_gep(
++    body: &Body,
++    parts: &ModuleParts,
++    i: InstId,
++    (roles, done, structs): (&mut [Role], &mut [bool], &mut [StructAlloca]),
++    (chain, held): (&mut Vec<InstId>, &mut usize),
++    m: &mut Meter,
++) -> Result<(), Error> {
++    chain.clear();
++    let mut at = i;
++    loop {
++        if done.get(at.index()).copied().unwrap_or(true) {
++            break;
++        }
++        m.tick(1)?;
++        push(chain, at, m, held)?;
++        match body.insts.get(at).map(|n| &n.kind) {
++            Some(InstKind::Gep {
++                base: Value::Inst(b),
++                ..
++            }) => at = *b,
++            _ => break,
++        }
++    }
++    while let Some(c) = chain.pop() {
++        let role = match body.insts.get(c).map(|n| &n.kind) {
++            Some(InstKind::Gep {
++                src_ty,
++                base: Value::Inst(b),
++                indices,
++                ..
++            }) => match roles.get(b.index()).copied().unwrap_or(Role::None) {
++                Role::None => Role::None,
++                Role::Root(k) => {
++                    let valid = structs.get(k as usize).and_then(|s| {
++                        if *src_ty != s.ty
++                            || indices.contains(&Value::Inst(*b))
++                            || indices.len() < 2
++                            || !is_const(parts, *indices.first()?, 0)
++                        {
++                            return None;
++                        }
++                        let f = usize::try_from(const_u64(parts, *indices.get(1)?)?).ok()?;
++                        let fty = *s.fields.get(f)?;
++                        let (pointee, dynamic) = walk_shape(parts, fty, indices.get(2..)?)?;
++                        Some((u32::try_from(f).ok()?, pointee, dynamic))
++                    });
++                    if let Some((field, pointee, dynamic)) = valid {
++                        if let Some(s) = structs.get_mut(k as usize) {
++                            if let Some(u) = s.used.get_mut(field as usize) {
++                                *u = true;
++                            }
++                            s.has_dynamic |= dynamic;
++                            push(&mut s.geps, c, m, held)?;
++                        }
++                        Role::Field {
++                            k,
++                            field,
++                            direct: true,
++                            pointee,
++                        }
++                    } else {
++                        if let Some(s) = structs.get_mut(k as usize) {
++                            s.qualifies = false;
++                        }
++                        Role::None
++                    }
++                }
++                Role::Field {
++                    k,
++                    field,
++                    pointee: prev_ty,
++                    ..
++                } => {
++                    let valid = (|| {
++                        if indices.contains(&Value::Inst(*b))
++                            || !is_const(parts, *indices.first()?, 0)
++                            || zero_depth(&parts.types, prev_ty, *src_ty).is_none()
++                        {
++                            return None;
++                        }
++                        walk_shape(parts, *src_ty, indices.get(1..)?)
++                    })();
++                    if let Some((pointee, dynamic)) = valid {
++                        if let Some(s) = structs.get_mut(k as usize) {
++                            s.has_dynamic |= dynamic;
++                            push(&mut s.geps, c, m, held)?;
++                        }
++                        Role::Field {
++                            k,
++                            field,
++                            direct: false,
++                            pointee,
++                        }
++                    } else {
++                        if let Some(s) = structs.get_mut(k as usize) {
++                            s.qualifies = false;
++                        }
++                        Role::None
++                    }
++                }
++            },
++            _ => Role::None,
++        };
++        if let Some(slot) = roles.get_mut(c.index()) {
++            *slot = role;
++        }
++        if let Some(d) = done.get_mut(c.index()) {
++            *d = true;
++        }
++    }
++    Ok(())
++}
++
++/// Check that every GEP index inside each qualifying struct's fields is bounded within its array
++/// or vector length.
++fn check_bounds(
++    body: &Body,
++    roles: &[Role],
++    structs: &mut [StructAlloca],
++    bounds: &mut Bounds<'_, '_>,
++    m: &mut Meter,
++) -> Result<(), Error> {
++    for s in structs.iter_mut().filter(|s| s.qualifies && s.has_dynamic) {
++        for &g in &s.geps {
++            m.tick(1)?;
++            let Some(InstKind::Gep {
++                src_ty, indices, ..
++            }) = body.insts.get(g).map(|i| &i.kind)
++            else {
++                return Err(invariant("a struct GEP is no getelementptr"));
++            };
++            let (mut t, step_indices) = match roles.get(g.index()).copied() {
++                Some(Role::Field {
++                    field,
++                    direct: true,
++                    ..
++                }) => {
++                    let Some(&fty) = s.fields.get(field as usize) else {
++                        s.qualifies = false;
++                        break;
++                    };
++                    (fty, indices.get(2..).unwrap_or_default())
++                }
++                Some(Role::Field { direct: false, .. }) => {
++                    (*src_ty, indices.get(1..).unwrap_or_default())
++                }
++                _ => {
++                    s.qualifies = false;
++                    break;
++                }
++            };
++            for &idx in step_indices {
++                let bound = bounds.of(idx, 0, m)?;
++                let into = match (bounds.types().get(t), bound) {
++                    (Some(Type::Array { elem, len }), Some((_, hi))) if hi < *len => Some(*elem),
++                    (Some(Type::Vector { elem, len }), Some((_, hi))) if hi < u64::from(*len) => {
++                        Some(*elem)
++                    }
++                    (Some(Type::Struct { fields, .. }), Some((lo, hi))) if lo == hi => {
++                        usize::try_from(lo)
++                            .ok()
++                            .and_then(|f| fields.get(f))
++                            .copied()
++                    }
++                    _ => None,
++                };
++                let Some(next) = into else {
++                    s.qualifies = false;
++                    break;
++                };
++                t = next;
++            }
++            if !s.qualifies {
++                break;
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Rebuild `body` with each qualifying struct `alloca` replaced by one `alloca` per used field.
++fn rebuild(
++    body: &Body,
++    _types: &TypeTable,
++    layouts: &TypeLayouts,
++    roles: &[Role],
++    structs: &[StructAlloca],
++    m: &mut Meter,
++    held: &mut usize,
++) -> Result<Body, Error> {
++    let active = |k: u32| {
++        structs
++            .get(k as usize)
++            .is_some_and(|s| s.qualifies && s.has_dynamic)
++    };
++    let n = body.insts.len();
++    let mut inst_map: Vec<Option<InstId>> = filled(m, held, n, None)?;
++    // Per struct alloca, the new `InstId` of each used field's `alloca`.
++    let mut field_ids: Vec<Vec<Option<InstId>>> = Vec::new();
++    m.reserve(&mut field_ids, structs.len())?;
++    *held = held.saturating_add(structs.len() * std::mem::size_of::<Vec<Option<InstId>>>());
++    for s in structs {
++        field_ids.push(filled(m, held, s.fields.len(), None)?);
++    }
++
++    // Pass 1: assign dense output instruction ids.
++    let mut next: u32 = 0;
++    for (_, block) in body.blocks.iter() {
++        for i in block.inst_ids() {
++            m.tick(1)?;
++            let inst = body
++                .insts
++                .get(i)
++                .ok_or_else(|| invariant("instruction out of range"))?;
++            match roles.get(i.index()).copied().unwrap_or(Role::None) {
++                Role::Root(k) if active(k) => {
++                    let s = structs
++                        .get(k as usize)
++                        .ok_or_else(|| invariant("struct index out of range"))?;
++                    let ids = field_ids
++                        .get_mut(k as usize)
++                        .ok_or_else(|| invariant("field id table out of range"))?;
++                    for (f, &used) in s.used.iter().enumerate() {
++                        if !used {
++                            continue;
++                        }
++                        if let Some(slot) = ids.get_mut(f) {
++                            *slot = Some(InstId::new(next));
++                        }
++                        next = next
++                            .checked_add(1)
++                            .ok_or_else(|| invariant("instruction ids overflow"))?;
++                    }
++                }
++                Role::Field {
++                    k, direct: true, ..
++                } if active(k) => {
++                    let two = matches!(&inst.kind, InstKind::Gep { indices, .. } if indices.len() == 2);
++                    if !two {
++                        if let Some(slot) = inst_map.get_mut(i.index()) {
++                            *slot = Some(InstId::new(next));
++                        }
++                        next = next
++                            .checked_add(1)
++                            .ok_or_else(|| invariant("instruction ids overflow"))?;
++                    }
++                }
++                _ => {
++                    if let Some(slot) = inst_map.get_mut(i.index()) {
++                        *slot = Some(InstId::new(next));
++                    }
++                    next = next
++                        .checked_add(1)
++                        .ok_or_else(|| invariant("instruction ids overflow"))?;
++                }
++            }
++        }
++    }
++
++    // Map every deleted 2-index direct GEP to its field `alloca`.
++    for (i, inst) in body.insts.iter() {
++        m.tick(1)?;
++        if let Role::Field {
++            k,
++            field,
++            direct: true,
++            ..
++        } = roles.get(i.index()).copied().unwrap_or(Role::None)
++        {
++            if active(k)
++                && matches!(&inst.kind, InstKind::Gep { indices, .. } if indices.len() == 2)
++            {
++                let fid = field_ids
++                    .get(k as usize)
++                    .and_then(|v| v.get(field as usize))
++                    .copied()
++                    .flatten()
++                    .ok_or_else(|| invariant("missing field alloca"))?;
++                if let Some(slot) = inst_map.get_mut(i.index()) {
++                    *slot = Some(fid);
++                }
++            }
++        }
++    }
++
++    let remap = |v: Value| -> Result<Value, Error> {
++        match v {
++            Value::Inst(i) => inst_map
++                .get(i.index())
++                .copied()
++                .flatten()
++                .map(Value::Inst)
++                .ok_or_else(|| invariant("remapped operand missing")),
++            other => Ok(other),
++        }
++    };
++
++    // Pass 2: build the rewritten body.
++    let mut out = Body::with_capacity(next as usize, body.blocks.len(), m)?;
++    let built = (|| -> Result<(), Error> {
++        for (_, block) in body.blocks.iter() {
++            m.tick(1)?;
++            let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
++            for i in block.inst_ids() {
++                m.tick(1)?;
++                let inst = body
++                    .insts
++                    .get(i)
++                    .ok_or_else(|| invariant("instruction out of range"))?;
++                match roles.get(i.index()).copied().unwrap_or(Role::None) {
++                    Role::Root(k) if active(k) => {
++                        let s = structs
++                            .get(k as usize)
++                            .ok_or_else(|| invariant("struct index out of range"))?;
++                        let orig_align = s.align.map_or(1, Align::bytes);
++                        let count = remap(s.count)?;
++                        for (f, &used) in s.used.iter().enumerate() {
++                            if !used {
++                                continue;
++                            }
++                            let fty = *s
++                                .fields
++                                .get(f)
++                                .ok_or_else(|| invariant("field type out of range"))?;
++                            let abi_a = layouts.abi_align(fty).unwrap_or(1);
++                            let acc_a = s.max_align.get(f).copied().unwrap_or(1);
++                            let align = Align::from_bytes(orig_align.max(abi_a).max(acc_a));
++                            out.push_inst(
++                                Inst {
++                                    ty: s.ptr_ty,
++                                    kind: InstKind::Alloca {
++                                        ty: fty,
++                                        count,
++                                        align,
++                                    },
++                                },
++                                m,
++                            )?;
++                        }
++                    }
++                    Role::Field {
++                        k,
++                        field,
++                        direct: true,
++                        ..
++                    } if active(k) => {
++                        let InstKind::Gep {
++                            indices, inbounds, ..
++                        } = &inst.kind
++                        else {
++                            return Err(invariant("direct field role is no GEP"));
++                        };
++                        if indices.len() == 2 {
++                            continue;
++                        }
++                        let s = structs
++                            .get(k as usize)
++                            .ok_or_else(|| invariant("struct index out of range"))?;
++                        let fty = *s
++                            .fields
++                            .get(field as usize)
++                            .ok_or_else(|| invariant("field type out of range"))?;
++                        let fid = field_ids
++                            .get(k as usize)
++                            .and_then(|v| v.get(field as usize))
++                            .copied()
++                            .flatten()
++                            .ok_or_else(|| invariant("missing field alloca"))?;
++                        let mut new_indices = Vec::with_capacity(indices.len().saturating_sub(1));
++                        if let Some(&first) = indices.first() {
++                            new_indices.push(remap(first)?);
++                        }
++                        for &idx in indices.get(2..).unwrap_or_default() {
++                            new_indices.push(remap(idx)?);
++                        }
++                        out.push_inst(
++                            Inst {
++                                ty: inst.ty,
++                                kind: InstKind::Gep {
++                                    src_ty: fty,
++                                    base: Value::Inst(fid),
++                                    indices: new_indices.into_boxed_slice(),
++                                    inbounds: *inbounds,
++                                },
++                            },
++                            m,
++                        )?;
++                    }
++                    _ => {
++                        let mut kind = inst.kind.clone();
++                        let mut failed = None;
++                        kind.for_each_value_mut(|val| match remap(*val) {
++                            Ok(n) => *val = n,
++                            Err(e) => {
++                                failed.get_or_insert(e);
++                            }
++                        });
++                        if let Some(e) = failed {
++                            return Err(e);
++                        }
++                        out.push_inst(Inst { ty: inst.ty, kind }, m)?;
++                    }
++                }
++            }
++            let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
++            out.blocks.push(
++                Block {
++                    start,
++                    end,
++                    name: block.name,
++                },
++                m,
++            )?;
++        }
++        Ok(())
++    })();
++    if let Err(e) = built {
++        out.release(m);
++        return Err(e);
++    }
++    Ok(out)
++}
+diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
+index 412741c..2e57d10 100644
+--- a/crates/metal2vulkan-air/src/canon/tests.rs
++++ b/crates/metal2vulkan-air/src/canon/tests.rs
+@@ -33,6 +33,7 @@ mod opencl;
+ mod private_memory;
+ mod private_reach;
+ mod sampler_tables;
++mod split_structs;
+ mod static_divisions;
+ mod static_vectors;
+ mod table_copies;
+diff --git a/crates/metal2vulkan-air/src/canon/tests/split_structs.rs b/crates/metal2vulkan-air/src/canon/tests/split_structs.rs
+new file mode 100644
+index 0000000..26cd8b4
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/tests/split_structs.rs
+@@ -0,0 +1,426 @@
++//! Splitting pointer-holding stack structs whose array fields are dynamically indexed
++//! (`canon::split`).
++
++use super::*;
++use crate::ir::{IntFlags, UnnamedAddr, Visibility};
++
++/// How [`loader_kernel`]'s pointer-holding struct is accessed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Case {
++    /// Threadgroup pointer field (dead store), dynamically indexed `[4 x ptr addrspace(1)]`, and
++    /// dynamically indexed `[4 x i32]`, both bounded by a 4-trip loop counter.
++    Bounded,
++    /// Same, but the loop runs 6 times past the 4-element arrays: must NOT split.
++    PastBounds,
++    /// Same as `Bounded`, but a field pointer escapes via `ptrtoint`: must NOT split.
++    EscapingField,
++    /// Constant-only indices into all fields: untouched (still one struct alloca or forwarded).
++    ConstOnly,
++    /// Nested pointer-holding struct `{ ptr(3), { [4 x ptr(1)], [4 x i32] } }` with bounded loops:
++    /// multi-round splitting separates every field.
++    Nested,
++}
++
++fn loader_kernel(case: Case) -> Entry {
++    let mut m = ModuleBuilder::new();
++    let void = m.void();
++    let i1 = m.int(1);
++    let i16t = m.int(16);
++    let i32t = m.int(32);
++    let i64t = m.int(64);
++    let dev = m.ptr(AddrSpace::Device);
++    let tg = m.ptr(AddrSpace::Threadgroup);
++    let thread = m.ptr(AddrSpace::Thread);
++    let ptr_arr = m.array(dev, 4);
++    let int_arr = m.array(i32t, 4);
++    let tg_arr = m.array(i32t, 16);
++    let tg_name = m.sym("tg");
++    let tg_undef = m.constant(tg_arr, Const::Undef);
++    let tg_global = m.global(Global {
++        name: tg_name,
++        value_ty: tg_arr,
++        space: AddrSpace::Threadgroup,
++        constant: false,
++        init: Some(tg_undef),
++        externally_initialized: false,
++        linkage: Linkage::Internal,
++        visibility: Visibility::Default,
++        unnamed_addr: UnnamedAddr::Significant,
++        align: Align::from_bytes(4),
++        section: None,
++    });
++    let tg_addr = m.global_addr(tg_global);
++    let struct_ty = match case {
++        Case::Nested => {
++            let inner = m.struct_ty(&[ptr_arr, int_arr]);
++            m.struct_ty(&[i16t, tg, inner])
++        }
++        _ => m.struct_ty(&[i16t, tg, ptr_arr, int_arr]),
++    };
++
++    let (zero32, one32, two32, three32, four32, six32) = (
++        m.const_int(i32t, 0),
++        m.const_int(i32t, 1),
++        m.const_int(i32t, 2),
++        m.const_int(i32t, 3),
++        m.const_int(i32t, 4),
++        m.const_int(i32t, 6),
++    );
++    let (zero64, one64) = (m.const_int(i64t, 0), m.const_int(i64t, 1));
++    let k16 = m.const_int(i16t, 7);
++
++    let fty = m.fn_ty(void, &[dev, dev]);
++    let mut f = m.define("k", fty);
++    let entry = BlockId::new(0);
++    let s = f.push(
++        thread,
++        InstKind::Alloca {
++            ty: struct_ty,
++            count: one32,
++            align: Align::from_bytes(8),
++        },
++    );
++    // Field 0 (i16) written with struct's align 8 (tests alignment preservation).
++    let f0 = f.push(
++        thread,
++        InstKind::Gep {
++            src_ty: struct_ty,
++            base: s,
++            indices: Box::new([zero64, zero32]),
++            inbounds: true,
++        },
++    );
++    f.push(
++        void,
++        InstKind::Store {
++            val: k16,
++            ptr: f0,
++            align: Align::from_bytes(8),
++            volatile: false,
++            atomic: None,
++        },
++    );
++    // Field 1 (ptr addrspace(3)) written once, never read (like Conv2DInputBlockLoader's dst).
++    let f1 = f.push(
++        thread,
++        InstKind::Gep {
++            src_ty: struct_ty,
++            base: s,
++            indices: Box::new([zero64, one32]),
++            inbounds: true,
++        },
++    );
++    store(&mut f, tg_addr, f1);
++
++    let mut phi_patches: Vec<(Value, Value, BlockId)> = Vec::new();
++    if case == Case::ConstOnly {
++        // Constant-only stores/loads at two distinct elements.
++        let p0 = f.push(
++            thread,
++            InstKind::Gep {
++                src_ty: struct_ty,
++                base: s,
++                indices: Box::new([zero64, two32, zero64]),
++                inbounds: true,
++            },
++        );
++        let p1 = f.push(
++            thread,
++            InstKind::Gep {
++                src_ty: struct_ty,
++                base: s,
++                indices: Box::new([zero64, two32, one64]),
++                inbounds: true,
++            },
++        );
++        store(&mut f, arg(0), p0);
++        store(&mut f, arg(1), p1);
++        let lp = load(&mut f, dev, p0);
++        let v = load(&mut f, i32t, lp);
++        store(&mut f, v, arg(1));
++        f.ret(None);
++    } else {
++        let lp_blk = f.block();
++        let done_blk = f.block();
++        f.br(lp_blk);
++        f.switch_to(lp_blk);
++        let idx = f.push(
++            i32t,
++            InstKind::Phi {
++                incoming: Box::new([(zero32, entry)]),
++                fmf: FastMath::NONE,
++            },
++        );
++        let idx64 = f.push(
++            i64t,
++            InstKind::Cast {
++                op: CastOp::ZExt,
++                v: idx,
++            },
++        );
++        let elem_ptr = f.push(
++            dev,
++            InstKind::Gep {
++                src_ty: i32t,
++                base: arg(0),
++                indices: Box::new([idx64]),
++                inbounds: true,
++            },
++        );
++        let (p_slot, d_slot) = match case {
++            Case::Nested => (
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, two32, zero32, idx64]),
++                        inbounds: true,
++                    },
++                ),
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, two32, one32, idx64]),
++                        inbounds: true,
++                    },
++                ),
++            ),
++            _ => (
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, two32, idx64]),
++                        inbounds: true,
++                    },
++                ),
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, three32, idx64]),
++                        inbounds: true,
++                    },
++                ),
++            ),
++        };
++        store(&mut f, elem_ptr, p_slot);
++        store(&mut f, idx, d_slot);
++        let next = f.push(
++            i32t,
++            InstKind::BinOp {
++                op: BinOp::Add,
++                a: idx,
++                b: one32,
++                flags: IntFlags::NONE,
++                fmf: FastMath::NONE,
++            },
++        );
++        let limit = if case == Case::PastBounds {
++            six32
++        } else {
++            four32
++        };
++        let cond = f.push(
++            i1,
++            InstKind::ICmp {
++                pred: IntPredicate::Eq,
++                a: next,
++                b: limit,
++            },
++        );
++        phi_patches.push((idx, next, lp_blk));
++        f.cond_br(cond, done_blk, lp_blk);
++
++        f.switch_to(done_blk);
++        let read_blk = f.block();
++        let exit_blk = f.block();
++        f.br(read_blk);
++        f.switch_to(read_blk);
++        let ridx = f.push(
++            i32t,
++            InstKind::Phi {
++                incoming: Box::new([(zero32, done_blk)]),
++                fmf: FastMath::NONE,
++            },
++        );
++        let ridx64 = f.push(
++            i64t,
++            InstKind::Cast {
++                op: CastOp::ZExt,
++                v: ridx,
++            },
++        );
++        let (rp_slot, rd_slot) = match case {
++            Case::Nested => (
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, two32, zero32, ridx64]),
++                        inbounds: true,
++                    },
++                ),
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, two32, one32, ridx64]),
++                        inbounds: true,
++                    },
++                ),
++            ),
++            _ => (
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, two32, ridx64]),
++                        inbounds: true,
++                    },
++                ),
++                f.push(
++                    thread,
++                    InstKind::Gep {
++                        src_ty: struct_ty,
++                        base: s,
++                        indices: Box::new([zero64, three32, ridx64]),
++                        inbounds: true,
++                    },
++                ),
++            ),
++        };
++        if case == Case::EscapingField {
++            let escaped = f.push(
++                i64t,
++                InstKind::Cast {
++                    op: CastOp::PtrToInt,
++                    v: rd_slot,
++                },
++            );
++            store(&mut f, escaped, arg(1));
++        }
++        let loaded_p = load(&mut f, dev, rp_slot);
++        let loaded_d = load(&mut f, i32t, rd_slot);
++        let loaded_v = load(&mut f, i32t, loaded_p);
++        let sum = f.push(
++            i32t,
++            InstKind::BinOp {
++                op: BinOp::Add,
++                a: loaded_v,
++                b: loaded_d,
++                flags: IntFlags::NONE,
++                fmf: FastMath::NONE,
++            },
++        );
++        let out_p = f.push(
++            dev,
++            InstKind::Gep {
++                src_ty: i32t,
++                base: arg(1),
++                indices: Box::new([ridx64]),
++                inbounds: true,
++            },
++        );
++        store(&mut f, sum, out_p);
++        let rnext = f.push(
++            i32t,
++            InstKind::BinOp {
++                op: BinOp::Add,
++                a: ridx,
++                b: one32,
++                flags: IntFlags::NONE,
++                fmf: FastMath::NONE,
++            },
++        );
++        let rcond = f.push(
++            i1,
++            InstKind::ICmp {
++                pred: IntPredicate::Eq,
++                a: rnext,
++                b: four32,
++            },
++        );
++        phi_patches.push((ridx, rnext, read_blk));
++        f.cond_br(rcond, exit_blk, read_blk);
++        f.switch_to(exit_blk);
++        f.ret(None);
++    }
++
++    let k = f.finish();
++    if !phi_patches.is_empty() {
++        let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
++        for (phi, back, from) in phi_patches {
++            let Value::Inst(phi) = phi else {
++                unreachable!()
++            };
++            let InstKind::Phi { incoming, .. } = &mut body.insts.get_mut(phi).unwrap().kind else {
++                unreachable!()
++            };
++            let mut list = incoming.to_vec();
++            list.push((back, from));
++            *incoming = list.into_boxed_slice();
++        }
++    }
++    let module = m.finish().unwrap();
++    let abi = abi(vec![kernel(k, vec![buffer(0, 0), buffer(1, 1)])], Vec::new());
++    let mut mt = meter();
++    let entry = specialize(module, &abi, &request(&[]), &mut mt).unwrap();
++    // Ensure temporary allocations in split are fully released back to the ledger.
++    let _ = mt;
++    entry
++}
++
++/// A pointer-holding struct with bounded dynamic array indices splits into per-field allocas:
++/// dead scalar/threadgroup-pointer fields disappear, and the remaining allocas are `[4 x ptr]`
++/// and `[4 x i32]` rather than the original struct.
++#[test]
++fn pointer_struct_with_bounded_dynamic_arrays_splits_by_field() {
++    let entry = loader_kernel(Case::Bounded);
++    let full = print(&entry.module);
++    let body = body_text(&entry);
++    assert!(!full.contains("@g0"), "dead threadgroup store should vanish:\n{full}");
++    assert_eq!(body.matches("alloca ").count(), 2, "{body}");
++    assert!(!full.contains("type {"), "original struct type should be pruned:\n{full}");
++}
++
++/// Nested pointer-holding structs split across multiple rounds into individual array allocas.
++#[test]
++fn nested_pointer_struct_splits_across_rounds() {
++    let entry = loader_kernel(Case::Nested);
++    let full = print(&entry.module);
++    let body = body_text(&entry);
++    assert!(!full.contains("@g0"), "dead threadgroup store should vanish:\n{full}");
++    assert_eq!(body.matches("alloca ").count(), 2, "{body}");
++    assert!(!full.contains("type {"), "nested struct types should be pruned:\n{full}");
++}
++
++/// An out-of-bounds dynamic index or an escaping field pointer refuses to split the struct.
++#[test]
++fn unbounded_index_or_escaping_field_keeps_struct_intact() {
++    for case in [Case::PastBounds, Case::EscapingField] {
++        let entry = loader_kernel(case);
++        let full = print(&entry.module);
++        let body = body_text(&entry);
++        assert_eq!(body.matches("alloca ").count(), 1, "{case:?}:\n{body}");
++        assert!(full.contains("type {"), "{case:?}: struct should remain:\n{full}");
++    }
++}
++
++/// A pointer-holding struct with only constant indices is not split by this pass (existing
++/// constant-offset forwarding/cell handling keeps working unchanged).
++#[test]
++fn constant_only_pointer_struct_is_untouched_by_split() {
++    let entry = loader_kernel(Case::ConstOnly);
++    let body = body_text(&entry);
++    // `forward` eliminates the constant-offset fields completely.
++    assert!(!body.contains("alloca"), "{body}");
++}

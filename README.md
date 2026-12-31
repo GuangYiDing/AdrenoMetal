@@ -51,12 +51,12 @@ IOSurface releases run outside the private locks.
 
 On Linux, `python3 tools/test-command-buffer-monitor.py` exercises the actual
 scheduling method with a caller-held monitor, with and without a handler, and
-checks callback reentry. `python3 tools/test-surface-retirement-monitor.py`
+checks callback reentry and scheduled-scope flag restoration. `python3 tools/test-surface-retirement-monitor.py`
 exercises actual retirement with empty and shared surface leases, checks balanced
 release and repeated cleanup, and verifies releases run outside the private lock.
 Both accept `--source FILE` to reproduce the failure on a previous frontend.
 
-Host regression tests cover descriptor-index exhaustion and retirement, completion timeouts, concurrent cache imports, cache ownership checks, heap placement, indirect declarations, texture views and heap retention behind an unsignaled event.
+Host regression tests cover descriptor-index exhaustion and retirement, completion timeouts, concurrent cache imports, cache ownership checks, heap placement, indirect declarations, texture views and heap retention behind an unsignaled event. `bridge/scheduled_host.mm` also verifies that a command buffer committed from inside a scheduled handler completes on the GPU rather than failing locally with `InScheduledHandler`.
 
 End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
 

@@ -36,6 +36,8 @@ extern "C" void _Block_object_assign(void *to, const void *from, int) {*(const v
 extern "C" void _Block_object_dispose(const void *, int) {}
 using NSUInteger=unsigned long;
 constexpr bool YES=true;
+using BOOL=bool;
+static __thread BOOL tInNbDidSchedule = false;
 #define nil ((id)0)
 struct Enumeration {NSUInteger state;id *itemsPtr;NSUInteger *mutationsPtr;NSUInteger extra[5];};
 @protocol MTLCommandBuffer @end
@@ -124,7 +126,25 @@ int main() {
                 withHandler,returned,callbacks.load(),completed.leaves);return 1;
         }
     }
-    std::puts("PASS: actual didSchedule returns under a caller-held monitor, with/without a handler; callbacks run outside the private lock");
+    {
+        // A commit issued from inside didSchedule must be identifiable so the frontend can bridge it
+        // past the runtime's scheduled-handler guard; the flag must be scoped to handler execution.
+        NBCommandBuffer *command=[NBCommandBuffer new];
+        new (&command->_callbackLock) std::mutex;
+        new (&command->_schedulingDelivered) std::atomic<bool>(false);
+        command->_scheduledHandlers=[NSArray new];
+        Group completed;command->_schedulingHandlers=&completed;
+        std::atomic<bool> inHandlerFlag(false); auto flagPtr=&inHandlerFlag;
+        MTLCommandBufferHandler handler=^(id<MTLCommandBuffer>) { flagPtr->store(tInNbDidSchedule); };
+        command->_scheduledHandlers->item=(id)handler;
+        if(tInNbDidSchedule) { std::puts("FAIL scheduled flag set before didSchedule"); return 1; }
+        [command didSchedule];
+        if(tInNbDidSchedule || !inHandlerFlag.load() || completed.leaves!=1) {
+            std::printf("FAIL didSchedule scheduled flag scope: inHandler=%d after=%d leaves=%u\n",
+                inHandlerFlag.load(),(int)tInNbDidSchedule,completed.leaves);return 1;
+        }
+    }
+    std::puts("PASS: actual didSchedule returns under a caller-held monitor, with/without a handler; callbacks run outside the private lock and track scheduled callback scope");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='command-buffer-monitor-') as directory:

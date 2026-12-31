@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 #include "../NativeBridgeMetalFrontend.h"
 
 static dispatch_time_t deadline() {return dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);}
@@ -137,8 +138,46 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
+        // A scheduled handler committing a second command buffer must complete on the GPU, not be
+        // refused locally with InScheduledHandler. Clients such as frame schedulers and fence/sync
+        // helpers commit follow-up command buffers from inside addScheduledHandler callbacks.
+        {
+            id<MTLCommandBuffer> first = [queue commandBuffer];
+            id<MTLCommandBuffer> second = [queue commandBuffer];
+            auto fill2 = [second blitCommandEncoder];
+            [fill2 fillBuffer:buffer range:NSMakeRange(32, 16) value:0x7c];
+            [fill2 endEncoding];
+
+            auto secondOk = std::make_shared<std::atomic<unsigned>>(0);
+            auto done = dispatch_semaphore_create(0);
+            [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                if (cb.status == MTLCommandBufferStatusCompleted) secondOk->fetch_add(1);
+                dispatch_semaphore_signal(done);
+            }];
+            [first addScheduledHandler:^(id<MTLCommandBuffer>) {
+                [second commit];
+            }];
+            auto fill1 = [first blitCommandEncoder];
+            [fill1 fillBuffer:buffer range:NSMakeRange(0, 16) value:0x21];
+            [fill1 endEncoding];
+            [first commit];
+
+            if (dispatch_semaphore_wait(done, deadline()) != 0) {
+                std::puts("FAIL scheduled-handler commit never delivered completion");
+                return 1;
+            }
+            [first waitUntilCompleted];
+            [second waitUntilCompleted];
+            const uint32_t fillWord = *(const uint32_t *)((const char *)buffer.contents + 32);
+            if (secondOk->load() != 1 || first.status != MTLCommandBufferStatusCompleted ||
+                second.status != MTLCommandBufferStatusCompleted || fillWord != 0x7c7c7c7cu) {
+                std::printf("FAIL scheduled-handler commit status: first=%lu second=%lu completed=%u word=0x%08x\n",
+                    (unsigned long)first.status, (unsigned long)second.status, secondOk->load(), fillWord);
+                return 1;
+            }
+        }
         if (!callerMonitor(queue, buffer)) return 1;
         CFRelease(surface);
-        std::puts("PASS: scheduling precedes completion on runtime/serial queues; scheduled waits ignore blocked completed handlers; frontend/runtime refusals announce no scheduling");
+        std::puts("PASS: scheduling precedes completion on runtime/serial queues; scheduled waits ignore blocked completed handlers; refusals announce no scheduling; scheduled-handler commit completes");
     }
 }

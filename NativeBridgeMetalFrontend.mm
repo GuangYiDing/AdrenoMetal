@@ -3107,6 +3107,13 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(nonatomic) MTLHeapType heapType;
 @end
 
+static __thread BOOL tInNbDidSchedule = NO;
+static dispatch_queue_t nbCommitHopQueue(void) {
+ static dispatch_queue_t q = nil;
+ static dispatch_once_t onceToken;
+ dispatch_once(&onceToken,^{q=dispatch_queue_create("org.blu-sharky.NativeAdrenoMetal.commit-hop",DISPATCH_QUEUE_SERIAL);});
+ return q;
+}
 @interface NBCommandBuffer : NBObject {
 @private
  // Consumers may hold @synchronized(commandBuffer) across a completion wait.
@@ -5829,8 +5836,9 @@ static char kUserDictionaryKey;
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
  // deadlock checks. The queue's completionQueue routes completed handlers only.
  if(leave){
-  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
-  dispatch_group_leave(self->_schedulingHandlers);
+  BOOL prevSchedFlag=tInNbDidSchedule;tInNbDidSchedule=YES;
+  @try { for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self); }
+  @finally { tInNbDidSchedule=prevSchedFlag;dispatch_group_leave(self->_schedulingHandlers); }
  }
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
@@ -5896,8 +5904,9 @@ static char kUserDictionaryKey;
   signaledSharedEvents.swap(_signaledSharedEvents);
  }
  if(leaveScheduling){
-  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
-  dispatch_group_leave(self->_schedulingHandlers);
+  BOOL prevSchedFlag=tInNbDidSchedule;tInNbDidSchedule=YES;
+  @try { for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self); }
+  @finally { tInNbDidSchedule=prevSchedFlag;dispatch_group_leave(self->_schedulingHandlers); }
  }
  // A locally refused command buffer never reaches the runtime's submit/Vulkan timeline semaphore,
  // so advance any valid MTLSharedEvent signal encoded on it monotonically on the host (after
@@ -6016,15 +6025,31 @@ static char kUserDictionaryKey;
   const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
   frontStage(traceNumber,self.commitIndex,6);
-  if(nmb_command_buffer_on_completed(_handle,completed,context) &&
-     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+  auto registerAndCommit=[&]() -> bool {
+   return nmb_command_buffer_on_completed(_handle,completed,context) &&
+          nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle);
+  };
+  __block bool committedOk=false;
+  __block NSString *hopError=nil;
+  if(tInNbDidSchedule){
+   // Scheduled handlers run on the runtime's submit thread with IN_SCHEDULED_HANDLER set, where
+   // the runtime refuses commit() even though it only enqueues. dispatch_sync to a serial queue
+   // can run inline on this thread, so hop with dispatch_async plus a semaphore: the FFI runs on
+   // a worker thread while -commit stays synchronous (status, caller tBatch and FIFO unchanged).
+   dispatch_semaphore_t sem=dispatch_semaphore_create(0);
+   dispatch_async(nbCommitHopQueue(),^{committedOk=registerAndCommit();if(!committedOk)hopError=[lastError() copy];dispatch_semaphore_signal(sem);});
+   dispatch_semaphore_wait(sem,DISPATCH_TIME_FOREVER);
+  }else{
+   committedOk=registerAndCommit();
+  }
+  if(committedOk) {
    frontStage(traceNumber,self.commitIndex,7);
    self.submitted=YES;
    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
    [self fireEarly];return;
   }
   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
-  [self refuse:[@"commit: " stringByAppendingString:lastError()]];
+  [self refuse:[@"commit: " stringByAppendingString:(hopError?:lastError())]];
  }
  self.failedLocally=YES;gCommitFailures++;
  self.submitted=YES;
@@ -6047,6 +6072,7 @@ static char kUserDictionaryKey;
  if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0) {
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
+  if(tInNbDidSchedule)return;
  }
  const bool tracing=traceWanted();
  const uint32_t cpuStart=tracing?threadCpuUs():0;

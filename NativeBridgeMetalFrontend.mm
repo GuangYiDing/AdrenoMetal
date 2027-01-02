@@ -4837,6 +4837,26 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
 @end
 
+static NSUInteger blitSliceCount(id<MTLTexture> t) {
+ const MTLTextureType type=t.textureType;
+ return t.arrayLength*((type==MTLTextureTypeCube || type==MTLTextureTypeCubeArray)?6:1);
+}
+static MTLSize blitMipSize(id<MTLTexture> t,NSUInteger level) {
+ if(level>=sizeof(NSUInteger)*8)return MTLSizeMake(1,1,1);
+ return MTLSizeMake(std::max<NSUInteger>(1,t.width>>level),std::max<NSUInteger>(1,t.height>>level),
+                    std::max<NSUInteger>(1,t.depth>>level));
+}
+static bool blitSameSize(MTLSize a,MTLSize b) {
+ return a.width==b.width && a.height==b.height && a.depth==b.depth;
+}
+static bool dvmBlockFormat(MTLPixelFormat format,NSUInteger &bytes,NSUInteger &width,NSUInteger &height);
+static bool blitBlockAligned(MTLPixelFormat format,MTLSize mip,MTLOrigin origin,NSUInteger width,NSUInteger height) {
+ NSUInteger bytes,bw,bh;
+ if(!dvmBlockFormat(format,bytes,bw,bh))return true;
+ return origin.x%bw==0 && origin.y%bh==0 &&
+        (width%bw==0 || width==mip.width-origin.x) && (height%bh==0 || height==mip.height-origin.y);
+}
+
 @interface NBBlitEncoder : NBEncoder
 @end
 @implementation NBBlitEncoder
@@ -4871,32 +4891,66 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
- [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];
- const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
+ if(ss>=blitSliceCount(s) || ds>=blitSliceCount(d) || sl>=s.mipmapLevelCount || dl>=d.mipmapLevelCount ||
+    z.width>UINT32_MAX || z.height>UINT32_MAX || z.depth>UINT32_MAX) {
+  [self.commandBuffer refuse:@"texture copy argument out of bounds"];return;
+ }
+ const MTLSize src=blitMipSize(s,sl),dst=blitMipSize(d,dl);
+ // Match the runtime's implicit extents before deciding whether this copy writes.
+ NSUInteger cw=z.width,ch=z.height,cd=z.depth;
+ if(!ch && (s.textureType==MTLTextureType1D || s.textureType==MTLTextureType1DArray))ch=1;
+ if(!cd && !(s.textureType==MTLTextureType3D && d.textureType==MTLTextureType3D))cd=1;
+ const bool empty=!cw || !ch || !cd;
+ auto outside=[empty](NSUInteger origin,NSUInteger extent) {return empty?origin>extent:origin>=extent;};
+ if(outside(so.x,src.width) || outside(so.y,src.height) || outside(so.z,src.depth) ||
+    outside(dO.x,dst.width) || outside(dO.y,dst.height) || outside(dO.z,dst.depth)) {
+  [self.commandBuffer refuse:@"texture copy argument out of bounds"];return;
+ }
+ // HEVC tiles can extend past the visible image. Leave empty copies intact for bridge validation.
+ if(!empty) {
+  cw=MIN(cw,MIN(src.width-so.x,dst.width-dO.x));
+  ch=MIN(ch,MIN(src.height-so.y,dst.height-dO.y));
+  cd=MIN(cd,MIN(src.depth-so.z,dst.depth-dO.z));
+  if(!blitBlockAligned(s.pixelFormat,src,so,cw,ch) || !blitBlockAligned(d.pixelFormat,dst,dO,cw,ch)) {
+   [self.commandBuffer refuse:@"texture copy is not block-aligned"];return;
+  }
+  [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];
+ }
+ const std::array<uint64_t,3> a={so.x,so.y,so.z},size={cw,ch,cd},b={dO.x,dO.y,dO.z};
  ENCODE([self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a.data(),size.data(),[(NBTexture *)d handle],ds,dl,b.data())
                 what:"copyFromTexture:toTexture:"]);
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)d
  destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)ns levelCount:(NSUInteger)nl {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
- auto slices=[](id<MTLTexture> t)->NSUInteger {return t.arrayLength*((t.textureType==MTLTextureTypeCube || t.textureType==MTLTextureTypeCubeArray)?6:1);};
+ const NSUInteger srcSlices=blitSliceCount(s),dstSlices=blitSliceCount(d);
  if(sl>s.mipmapLevelCount || nl>s.mipmapLevelCount-sl || dl>d.mipmapLevelCount || nl>d.mipmapLevelCount-dl ||
-    ss>slices(s) || ns>slices(s)-ss || ds>slices(d) || ns>slices(d)-ds) {[self.commandBuffer refuse:@"texture copy range out of bounds"];return;}
+    ss>srcSlices || ns>srcSlices-ss || ds>dstSlices || ns>dstSlices-ds) {
+  [self.commandBuffer refuse:@"texture copy range out of bounds"];return;
+ }
+ if(ns && nl && !blitSameSize(blitMipSize(s,sl),blitMipSize(d,dl))) {
+  [self.commandBuffer refuse:@"texture copy mip dimensions differ"];return;
+ }
  for(NSUInteger slice=0;slice<ns;slice++)for(NSUInteger level=0;level<nl;level++) {
   const NSUInteger mip=sl+level;
-  MTLSize size=MTLSizeMake(MAX(s.width>>mip,(NSUInteger)1),MAX(s.height>>mip,(NSUInteger)1),MAX(s.depth>>mip,(NSUInteger)1));
-  [self copyFromTexture:s sourceSlice:ss+slice sourceLevel:mip sourceOrigin:MTLOriginMake(0,0,0) sourceSize:size
+  [self copyFromTexture:s sourceSlice:ss+slice sourceLevel:mip sourceOrigin:MTLOriginMake(0,0,0) sourceSize:blitMipSize(s,mip)
     toTexture:d destinationSlice:ds+slice destinationLevel:dl+level destinationOrigin:MTLOriginMake(0,0,0)];
  }
 }
 - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
- const NSUInteger levels=MIN(s.mipmapLevelCount,d.mipmapLevelCount),slices=MIN(s.arrayLength,d.arrayLength);
- for(NSUInteger slice=0;slice<slices;slice++)for(NSUInteger level=0;level<levels;level++) {
-  MTLSize size=MTLSizeMake(MAX(s.width>>level,(NSUInteger)1),MAX(s.height>>level,(NSUInteger)1),MAX(s.depth>>level,(NSUInteger)1));
-  [self copyFromTexture:s sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0,0,0) sourceSize:size toTexture:d destinationSlice:slice
-       destinationLevel:level destinationOrigin:MTLOriginMake(0,0,0)];
+ const NSUInteger srcLevels=s.mipmapLevelCount,dstLevels=d.mipmapLevelCount;
+ if(!srcLevels || !dstLevels)return;
+ // One texture must start at level zero. Find its dimensions in the other's mip chain.
+ const MTLSize src=blitMipSize(s,0),dst=blitMipSize(d,0);
+ NSUInteger sl=0,dl=0;
+ if(src.width>dst.width || src.height>dst.height || src.depth>dst.depth) {
+  while(sl+1<srcLevels && !blitSameSize(blitMipSize(s,sl),dst))++sl;
+ } else {
+  while(dl+1<dstLevels && !blitSameSize(src,blitMipSize(d,dl)))++dl;
  }
+ [self copyFromTexture:s sourceSlice:0 sourceLevel:sl toTexture:d destinationSlice:0 destinationLevel:dl
+            sliceCount:MIN(blitSliceCount(s),blitSliceCount(d)) levelCount:MIN(srcLevels-sl,dstLevels-dl)];
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)o sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image
             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level

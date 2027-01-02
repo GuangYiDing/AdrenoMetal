@@ -6,9 +6,11 @@
 //   - 3D-3 (GAP-3 + GAP-1): supportsFeatureSet:10000..10005 + honestSamplesEnabled override
 //   - 3D-5 (GAP-5): waitUntilScheduled GPU completion wait for non-WS IOSurface CBs without blocking on _handlers
 //   - GAP-4 Tier 4A: intra-process MTLSharedEventHandle export/import + dealloc weak invalidation
+//   - Texture blits: mip clipping, argument and block validation, cube faces and empty IOSurface writes
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +46,18 @@ static std::vector<uint64_t> gDepthStoreActions;
 static std::vector<uint64_t> gStencilStoreActions;
 static std::atomic<uint32_t> gBlitEncoders{0};
 static std::atomic<uint32_t> gBlitCopies{0};
+struct TextureCopy {
+    std::array<uint64_t, 3> size;
+    uint64_t srcSlice = 0, srcLevel = 0, dstSlice = 0, dstLevel = 0;
+    std::array<uint64_t, 3> srcOrigin = {}, dstOrigin = {};
+
+    bool operator==(const TextureCopy &other) const {
+        return size == other.size && srcSlice == other.srcSlice && srcLevel == other.srcLevel &&
+               dstSlice == other.dstSlice && dstLevel == other.dstLevel &&
+               srcOrigin == other.srcOrigin && dstOrigin == other.dstOrigin;
+    }
+};
+static std::vector<TextureCopy> gTextureCopies;
 static std::atomic<int> gWaitResult{0};
 static std::atomic<uint32_t> gWaitCalls{0};
 static std::atomic<uint32_t> gWaitScheduledCalls{0};
@@ -273,8 +287,11 @@ NmbEncoder *nmb_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderP
 bool nmb_encoder_end(NmbEncoder *e) { delete e; return true; }
 void nmb_encoder_discard(NmbEncoder *e) { delete e; }
 bool nmb_encoder_set_texture(NmbEncoder *, uint32_t, NmbTexture *, uint32_t) { return true; }
-bool nmb_blit_copy_texture(NmbEncoder *, NmbTexture *, uint64_t, uint64_t, const uint64_t[3],
-                           const uint64_t[3], NmbTexture *, uint64_t, uint64_t, const uint64_t[3]) {
+bool nmb_blit_copy_texture(NmbEncoder *, NmbTexture *, uint64_t ss, uint64_t sl, const uint64_t so[3],
+                           const uint64_t size[3], NmbTexture *, uint64_t ds, uint64_t dl, const uint64_t dst[3]) {
+    std::lock_guard<std::mutex> lock(gRecLock);
+    gTextureCopies.push_back({{size[0], size[1], size[2]}, ss, sl, ds, dl,
+                              {so[0], so[1], so[2]}, {dst[0], dst[1], dst[2]}});
     gBlitCopies.fetch_add(1);
     return true;
 }
@@ -521,6 +538,134 @@ static id<MTLTexture> makeTex(id<MTLDevice> dev, NSUInteger samples) {
     return [dev newTextureWithDescriptor:d];
 }
 
+static bool checkBlit(id<MTLCommandQueue> q, void (^encode)(id<MTLBlitCommandEncoder>),
+                      const std::vector<TextureCopy> &expected, NSString *refusal = nil) {
+    {
+        std::lock_guard<std::mutex> lock(gRecLock);
+        gTextureCopies.clear();
+    }
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    encode(blit);
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (refusal) {
+        if (cb.status != MTLCommandBufferStatusError || ![cb.error.localizedDescription isEqualToString:refusal]) return false;
+    } else if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    std::lock_guard<std::mutex> lock(gRecLock);
+    return gTextureCopies == expected;
+}
+
+static bool checkRegion(id<MTLCommandQueue> q, id<MTLTexture> src, id<MTLTexture> dst, TextureCopy copy,
+                        std::array<uint64_t, 3> expected, NSString *refusal = nil) {
+    const auto s = copy.srcOrigin, d = copy.dstOrigin, z = copy.size;
+    TextureCopy result = copy;
+    result.size = expected;
+    return checkBlit(q, ^(id<MTLBlitCommandEncoder> blit) {
+        [blit copyFromTexture:src sourceSlice:copy.srcSlice sourceLevel:copy.srcLevel sourceOrigin:MTLOriginMake(s[0], s[1], s[2])
+                   sourceSize:MTLSizeMake(z[0], z[1], z[2]) toTexture:dst destinationSlice:copy.dstSlice
+             destinationLevel:copy.dstLevel destinationOrigin:MTLOriginMake(d[0], d[1], d[2])];
+    }, refusal ? std::vector<TextureCopy>{} : std::vector<TextureCopy>{result}, refusal);
+}
+
+static int testTextureCopies(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                  width:32 height:32 mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.mipmapLevelCount = 3;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:desc];
+    desc.width = desc.height = 16;
+    id<MTLTexture> small = [dev newTextureWithDescriptor:desc];
+    CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromTexture:src toTexture:small];
+    }, {{{16,16,1}, 0,1,0,0}, {{8,8,1}, 0,2,0,1}}), "whole copy starts at matching source mip");
+    CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromTexture:small toTexture:src];
+    }, {{{16,16,1}, 0,0,0,1}, {{8,8,1}, 0,1,0,2}}), "whole copy starts at matching destination mip");
+    CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromTexture:src sourceSlice:0 sourceLevel:0 toTexture:small destinationSlice:0 destinationLevel:0
+                sliceCount:1 levelCount:2];
+    }, {}, @"texture copy mip dimensions differ"), "explicit range requires matching starting mips");
+
+    desc.width = 30;
+    desc.height = 28;
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:desc];
+    // The last HEVC tile can request a full macroblock past the visible image.
+    CHECK(checkRegion(q, src, dst, {{16,16,1}, 0,0,0,0, {18,16,0}, {16,16,0}}, {14,12,1}), "2D tile clipped to image");
+    CHECK(checkRegion(q, src, dst, {{8,8,1}, 0,2,0,1, {1,0,0}, {6,8,0}}, {7,6,1}), "clip against distinct mip levels");
+    CHECK(checkRegion(q, src, dst, {{UINT32_MAX,1,1}}, {30,1,1}), "largest bridge extent still clips");
+    CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromTexture:src toTexture:dst];
+    }, {}, @"texture copy mip dimensions differ"), "whole copy requires a matching base mip");
+
+    desc.textureType = MTLTextureType3D;
+    desc.depth = 8;
+    id<MTLTexture> volume = [dev newTextureWithDescriptor:desc];
+    desc.depth = 6;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:desc];
+    CHECK(checkRegion(q, volume, target, {{8,8,4}, 0,1,0,1, {8,5,1}, {5,8,1}}, {7,6,2}), "3D mip clips all axes");
+    CHECK(checkRegion(q, volume, target, {{8,8,0}}, {8,8,0}), "zero depth stays empty between 3D textures");
+
+    NSString *bounds = @"texture copy argument out of bounds";
+    const NSUInteger big = (NSUInteger)UINT32_MAX + 1;
+    const TextureCopy invalid[] = {
+        {{1,1,1}, 1,0,0,0}, {{1,1,1}, 0,0,1,0}, {{1,1,1}, 0,3,0,0}, {{1,1,1}, 0,0,0,3},
+        {{1,1,1}, 0,1,0,0, {16,0,0}}, {{1,1,1}, 0,0,0,1, {}, {0,14,0}},
+        {{1,1,1}, 0,0,0,0, {0,0,1}}, {{1,1,1}, 0,0,0,0, {}, {NSUIntegerMax,0,0}},
+        {{big,1,1}}, {{1,big,1}}, {{1,1,big}}, {{0,big,1}}
+    };
+    for (const auto &bad : invalid) {
+        CHECK(checkRegion(q, src, dst, bad, {}, bounds), "invalid copy refused before bridge");
+    }
+    CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromTexture:src sourceSlice:0 sourceLevel:0 toTexture:dst destinationSlice:0 destinationLevel:2
+                sliceCount:1 levelCount:2];
+    }, {}, @"texture copy range out of bounds"), "refuse entire invalid mip range");
+
+    desc.textureType = MTLTextureType2D;
+    desc.width = desc.height = 10;
+    desc.depth = desc.mipmapLevelCount = 1;
+    desc.pixelFormat = MTLPixelFormatASTC_4x4_LDR;
+    id<MTLTexture> astc = [dev newTextureWithDescriptor:desc], other = [dev newTextureWithDescriptor:desc];
+    NSString *block = @"texture copy is not block-aligned";
+    CHECK(checkRegion(q, astc, other, {{3,4,1}}, {}, block), "interior partial block");
+    CHECK(checkRegion(q, astc, other, {{4,4,1}, 0,0,0,0, {1,0,0}}, {}, block), "unaligned source");
+    CHECK(checkRegion(q, astc, other, {{4,4,1}, 0,0,0,0, {}, {0,1,0}}, {}, block), "unaligned destination");
+    CHECK(checkRegion(q, astc, other, {{4,4,1}, 0,0,0,0, {8,0,0}}, {}, block), "partial block only at source edge");
+    CHECK(checkRegion(q, astc, other, {{4,4,1}, 0,0,0,0, {}, {0,8,0}}, {}, block), "partial block only at destination edge");
+    CHECK(checkRegion(q, astc, other, {{4,4,1}, 0,0,0,0, {8,8,0}, {8,8,0}}, {2,2,1}), "both edges allow partial block");
+    CHECK(checkRegion(q, astc, other, {{4,4,1}, 0,0,0,0, {4,0,0}, {0,4,0}}, {4,4,1}), "full ASTC block");
+
+    desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    desc.height = 1;
+    for (MTLTextureType type : {MTLTextureType1D, MTLTextureType1DArray}) {
+        desc.textureType = type;
+        id<MTLTexture> a = [dev newTextureWithDescriptor:desc], b = [dev newTextureWithDescriptor:desc];
+        CHECK(checkRegion(q, a, b, {{11,0,0}}, {10,1,1}), "1D copy normalizes height and depth before clipping");
+    }
+    desc.height = desc.width;
+    for (NSUInteger cubes : {1u, 2u}) {
+        desc.textureType = cubes == 1 ? MTLTextureTypeCube : MTLTextureTypeCubeArray;
+        desc.arrayLength = cubes;
+        id<MTLTexture> a = [dev newTextureWithDescriptor:desc], b = [dev newTextureWithDescriptor:desc];
+        std::vector<TextureCopy> faces;
+        for (NSUInteger i = 0; i < cubes * 6; ++i) faces.push_back({{10,10,1}, i,0,i,0});
+        CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> blit) {
+            [blit copyFromTexture:a toTexture:b];
+        }, faces), "whole cube copy includes every face in order");
+        CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> blit) {
+            [blit copyFromTexture:a sourceSlice:0 sourceLevel:0 toTexture:b destinationSlice:0
+                 destinationLevel:0 sliceCount:cubes * 6 levelCount:1];
+        }, faces), "explicit cube range includes every face in order");
+        CHECK(checkBlit(q, ^(id<MTLBlitCommandEncoder> blit) {
+            [blit copyFromTexture:a sourceSlice:cubes * 6 - 1 sourceLevel:0 toTexture:b destinationSlice:0
+                 destinationLevel:0 sliceCount:2 levelCount:1];
+        }, {}, @"texture copy range out of bounds"), "refuse entire invalid face range");
+    }
+    return 0;
+}
+
 @protocol CaptureSubmission
 - (BOOL)commitAndWaitUntilSubmitted;
 @end
@@ -536,6 +681,7 @@ int main() {
         CHECK(dev != nil, "device open");
         id<MTLCommandQueue> q = [dev newCommandQueue];
         CHECK(q != nil, "queue open");
+        CHECK(testTextureCopies(dev, q) == 0, "texture copy regressions");
 
         // 1. 3D-3 (GAP-3 + GAP-1): family, featureSet, honest-samples
         CHECK([dev supportsFamily:(MTLGPUFamily)2001] == macOn, "Mac1 family");
@@ -1186,6 +1332,24 @@ int main() {
             CHECK(dstSeed2 == dstSeed1 + 1, "blit destination IOSurface bumps seed on completion");
             CHECK(IOSurfaceGetSeed(srcSurf) == srcSeedBeforeBlit, "blit source IOSurface must NOT bump seed");
 
+            auto *rgba = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                           width:16 height:16 mipmapped:NO];
+            id<MTLTexture> srcRGBA = [dev newTextureWithDescriptor:rgba iosurface:srcSurf plane:0];
+            id<MTLTexture> dstRGBA = [dev newTextureWithDescriptor:rgba iosurface:dstSurf plane:0];
+            CHECK(checkRegion(q, srcRGBA, dstRGBA, {{1,1,0}}, {1,1,1}), "2D zero depth becomes one");
+            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed2 + 1, "normalized 2D copy bumps destination seed");
+            CHECK(checkRegion(q, srcRGBA, dstRGBA, {{17,1,0}}, {16,1,1}), "normalize 2D depth before clipping");
+            const uint32_t dstSeed3 = IOSurfaceGetSeed(dstSurf);
+            CHECK(dstSeed3 == dstSeed2 + 2, "clipped 2D copy bumps destination seed");
+            const TextureCopy emptyCopies[] = {{{0,1,1}}, {{0,17,1}}, {{17,0,1}}, {{0,1,1}, 0,0,0,0, {16,0,0}, {16,0,0}}};
+            for (const auto &empty : emptyCopies) {
+                CHECK(checkRegion(q, srcRGBA, dstRGBA, empty, empty.size), "empty copy reaches bridge unclipped");
+                CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed3, "empty copy leaves destination seed unchanged");
+            }
+            CHECK(checkRegion(q, srcRGBA, dstRGBA, {{0,1,1}, 0,0,0,0, {17,0,0}}, {}, @"texture copy argument out of bounds"),
+                  "empty copy past the mip boundary is refused");
+            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed3, "refused empty copy leaves destination seed unchanged");
+
             // 7c. Render pass with MTLStoreActionDontCare does NOT bump seed.
             {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -1198,7 +1362,7 @@ int main() {
                 [cb commit];
                 [cb waitUntilCompleted];
             }
-            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed2, "MTLStoreActionDontCare does NOT bump IOSurface seed");
+            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed3, "MTLStoreActionDontCare does NOT bump IOSurface seed");
 
             // 7d. Uncommitted command buffer dropped without commit does NOT bump seed and leaks zero refs.
             @autoreleasepool {
@@ -1210,7 +1374,7 @@ int main() {
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
                 [enc endEncoding];
             }
-            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed2, "uncommitted CB drop does NOT bump IOSurface seed");
+            CHECK(IOSurfaceGetSeed(dstSurf) == dstSeed3, "uncommitted CB drop does NOT bump IOSurface seed");
 
             dstTex0 = nil; dstTex1 = nil; srcTex = nil;
             CFRelease(dstSurf);
